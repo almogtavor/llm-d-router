@@ -140,21 +140,30 @@ func (c *Screener) Screen(ctx context.Context, request *fwksched.InferenceReques
 	return result
 }
 
-// ServedEndpoints returns the endpoints a request without a forwarded revision
+// ServedEndpoints keeps the endpoints a request without a forwarded revision
 // can reach. Admission computes saturation over them, so a revision missing a
 // required role does not dilute the saturation of the revisions that serve.
+// It compacts endpoints in place, so callers must pass a slice they own.
 func (c *Screener) ServedEndpoints(endpoints []fwkdl.Endpoint) []fwkdl.Endpoint {
 	if !c.config.RevisionGating.Active() {
 		return endpoints
 	}
 	shares := c.distributionSnapshot().shares
-	result := make([]fwkdl.Endpoint, 0, len(endpoints))
+	if len(shares) == 0 {
+		return nil
+	}
+	n := 0
 	for _, endpoint := range endpoints {
-		if endpoint != nil && endpoint.GetMetadata() != nil && shares[endpoint.GetMetadata().Labels[c.revisionLabelKey]] > 0 {
-			result = append(result, endpoint)
+		if endpoint == nil {
+			continue
+		}
+		if meta := endpoint.GetMetadata(); meta != nil && shares[meta.Labels[c.revisionLabelKey]] > 0 {
+			endpoints[n] = endpoint
+			n++
 		}
 	}
-	return result
+	clear(endpoints[n:])
+	return endpoints[:n]
 }
 
 // logMissingRoles logs once per change of the missing role set. A required

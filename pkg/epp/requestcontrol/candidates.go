@@ -169,6 +169,7 @@ func (d *DatastoreEndpointCandidates) Locate(ctx context.Context, requestMetadat
 // servedEndpointsFilter is a plugin, such as the DisaggregatedSet rollout screener, that knows which endpoints
 // no new request can reach.
 type servedEndpointsFilter interface {
+	// ServedEndpoints may compact endpoints in place and return a prefix of it.
 	ServedEndpoints(endpoints []fwkdl.Endpoint) []fwkdl.Endpoint
 }
 
@@ -179,7 +180,8 @@ type servedEndpointCandidates struct {
 
 // ServedEndpointCandidates wraps candidates for admission so saturation leaves out the endpoints a plugin never
 // routes new requests to. The director keeps the unwrapped candidates, since a forwarded revision can still reach them.
-func ServedEndpointCandidates(candidates contracts.EndpointCandidates, plugins []plugin.Plugin) contracts.EndpointCandidates {
+// It takes the datastore candidates because their Locate returns a fresh slice, which the filters compact in place.
+func ServedEndpointCandidates(candidates *DatastoreEndpointCandidates, plugins []plugin.Plugin) contracts.EndpointCandidates {
 	var filters []servedEndpointsFilter
 	for _, p := range plugins {
 		if f, ok := p.(servedEndpointsFilter); ok {

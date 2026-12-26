@@ -72,9 +72,11 @@ type Screener struct {
 	prefixMatchDataKey fwkplugin.DataKey
 	selections         *selectionFractions
 
-	mu           sync.RWMutex
-	pods         map[types.NamespacedName]podInfo
-	distribution revisionDistribution
+	mu   sync.RWMutex
+	pods map[types.NamespacedName]podInfo
+	// distribution is replaced under mu and loaded without it, so Screen and
+	// ServedEndpoints take no lock.
+	distribution atomic.Pointer[revisionDistribution]
 
 	// split is the active trafficSplit, guarded by mu; PrepareReconfigure
 	// replaces it. Screen reads the copy in distribution.
@@ -194,7 +196,7 @@ func newScreener(name string, config Config, scope labels.Selector, handle fwkpl
 		pods:                     make(map[types.NamespacedName]podInfo),
 	}
 	screener.split = config.RevisionGating.trafficSplit()
-	screener.distribution.split = screener.split
+	screener.distribution.Store(&revisionDistribution{split: screener.split})
 	if config.RevisionGating.affinityMode() == AffinityModePrefix && config.RevisionGating.Affinity.PrefixCache != nil {
 		screener.prefixCache = config.RevisionGating.Affinity.PrefixCache
 		screener.prefixMatchDataKey = attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(screener.prefixCache.ProducerName)
@@ -345,7 +347,7 @@ func (c *Screener) rebuildDistributionLocked() {
 			}
 		}
 	}
-	previous := c.distribution
+	previous := c.distributionSnapshot()
 	next := newRevisionDistribution(roleCounts, requiredRoles, mode, shareRole)
 	next.podShares = next.shares
 	next.classes = classes
@@ -356,8 +358,8 @@ func (c *Screener) rebuildDistributionLocked() {
 	next.needsCoordination = c.config.RevisionGating.coordinationEnabled() && len(observedRevisions) > 1
 	next.missingRoles = missingRoles(roleCounts, requiredRoles)
 	next.generation = previous.generation + 1
-	c.distribution = next
-	recordRevisionGatingShares(c.typedName.Name, mode, previous, c.distribution)
+	c.distribution.Store(&next)
+	recordRevisionGatingShares(c.typedName.Name, mode, *previous, next)
 }
 
 func missingRoles(roleCounts map[string]map[string]int, requiredRoles []string) []string {
@@ -442,10 +444,13 @@ func dominantRole(covered map[string]map[string]int, requiredRoles []string) str
 	return dominant
 }
 
-func (c *Screener) distributionSnapshot() revisionDistribution {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.distribution
+var emptyDistribution revisionDistribution
+
+func (c *Screener) distributionSnapshot() *revisionDistribution {
+	if d := c.distribution.Load(); d != nil {
+		return d
+	}
+	return &emptyDistribution
 }
 
 // routeShares returns, for each route, the pod-count shares of the revisions
@@ -471,7 +476,7 @@ func routeShares(podShares map[string]float64, classes map[string]string, split 
 // routedShares returns the pod-count shares of the revisions in allowed that
 // the first matching route targets, or nil when none matches or none is
 // allowed.
-func routedShares(request *fwksched.InferenceRequest, distribution revisionDistribution, allowed map[string]struct{}) map[string]float64 {
+func routedShares(request *fwksched.InferenceRequest, distribution *revisionDistribution, allowed map[string]struct{}) map[string]float64 {
 	split := distribution.split
 	if split == nil || len(split.Routes) == 0 || request == nil {
 		return nil
