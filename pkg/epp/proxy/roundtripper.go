@@ -26,9 +26,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,11 +51,22 @@ import (
 // within Config.HeaderTimeout of RoundTrip entry.
 var ErrResponseHeaderTimeout = errors.New("timeout awaiting response headers")
 
+// inputControlKeys maps the request.InputControlHeaders to the names
+// http.Header stores them under. Header.Del would build most of them again for
+// every pod call.
+var inputControlKeys = func() map[string]string {
+	keys := make(map[string]string, request.InputControlHeaders.Len())
+	for name := range request.InputControlHeaders {
+		keys[name] = http.CanonicalHeaderKey(name)
+	}
+	return keys
+}()
+
 // errBodyReleased reports a GetBody call after the upload body was released.
 var errBodyReleased = errors.New("request body already released")
 
 const (
-	// readChunk is the growth step of the request body buffer.
+	// readChunk is the smallest growth step of the request body buffer.
 	readChunk = 32 << 10
 	// maxPrealloc caps the buffer allocated from a declared Content-Length.
 	maxPrealloc = 1 << 20
@@ -197,6 +208,25 @@ func (c *call) run() (*http.Response, error) {
 	return c.send(&decision)
 }
 
+// loadSegmentedBody reserves the declared length of an in-memory body that
+// reqcommon.SegmentedBody returned and uses its segments without reading
+// req.Body: a single non-empty segment in place, several joined into one
+// buffer. Parsers may return strings that point into a segment used in
+// place, so the caller must not modify it while the request is live.
+func (c *call) loadSegmentedBody(segs [][]byte) error {
+	total := c.req.ContentLength
+	if total > math.MaxInt {
+		return errcommon.Error{Code: errcommon.PayloadTooLarge, Msg: "request body too large"}
+	}
+	added, err := c.rt.engine.ReserveRequestBodyChunk(0, int(total))
+	if err != nil {
+		return err
+	}
+	c.reserved = added
+	c.body = reqcommon.JoinSegments(segs)
+	return nil
+}
+
 // bodyRead is the result of readBody. engineErr is a limit the engine answers;
 // readErr is a failed read.
 type bodyRead struct {
@@ -208,9 +238,22 @@ type bodyRead struct {
 // awaitBody reads the request body on its own goroutine, so the header timer
 // and a client disconnect end a stalled upload. When c.ctx ends first, it
 // closes the body to unblock the read and returns err; the unbuffered channel
-// leaves the reservation with the read goroutine, which releases it.
+// leaves the reservation with the read goroutine, which releases it. An
+// in-memory body from reqcommon.SegmentedBody is loaded on the calling
+// goroutine, with c.ctx checked before and after the load.
 func (c *call) awaitBody() (engineErr, readErr, err error) {
 	c.bodyRead = true
+	if segs, ok := reqcommon.SegmentedBody(c.req); ok {
+		defer c.closeReqBody()
+		if c.ctx.Err() != nil {
+			return nil, context.Cause(c.ctx), nil
+		}
+		engineErr = c.loadSegmentedBody(segs)
+		if c.ctx.Err() != nil {
+			return nil, context.Cause(c.ctx), nil
+		}
+		return engineErr, nil, nil
+	}
 	done := make(chan bodyRead)
 	budget := c.rt.engine.RequestBodyBudget()
 	go func() {
@@ -240,22 +283,35 @@ func (c *call) awaitBody() (engineErr, readErr, err error) {
 
 // readBody buffers the request body against the engine's size limit and shared
 // body budget, and stops once ctx ends. It touches no session state, so it can
-// run on its own goroutine.
+// run on its own goroutine. Parsers may return strings that point into the
+// returned body without copying, so the body must not be pooled, reused, or
+// modified while the request is live.
 func readBody(ctx context.Context, eng *engine.Engine, req *http.Request) bodyRead {
 	r := io.Reader(req.Body)
+	// maxBuf bounds buffer growth: the declared length, or one byte past the
+	// size limit, whichever is smaller. A non-positive value is unbounded.
+	maxBuf := req.ContentLength
 	if limit := eng.MaxRequestBodySize(); limit > 0 {
 		r = io.LimitReader(r, int64(limit)+1)
+		if maxBuf <= 0 || maxBuf > int64(limit)+1 {
+			maxBuf = int64(limit) + 1
+		}
 	}
 	out := bodyRead{body: make([]byte, 0, min(max(req.ContentLength, 0), maxPrealloc))}
+	var probe []byte
 	for {
 		dst := out.body[len(out.body):cap(out.body)]
 		if len(dst) == 0 {
-			if int64(len(out.body)) == req.ContentLength {
-				// A reader can return the last byte with a nil error and io.EOF on
-				// the next read, so look for it without growing the buffer.
-				dst = make([]byte, 1)
+			if req.ContentLength <= 0 || int64(len(out.body)) == req.ContentLength {
+				// The body may be complete, and a reader can return the last byte
+				// with a nil error and io.EOF on the next read, so look for more
+				// without growing the buffer.
+				if probe == nil {
+					probe = make([]byte, 1)
+				}
+				dst = probe
 			} else {
-				out.body = slices.Grow(out.body, readChunk)
+				out.body = growBody(out.body, maxBuf)
 				dst = out.body[len(out.body):cap(out.body)]
 			}
 		}
@@ -275,6 +331,9 @@ func readBody(ctx context.Context, eng *engine.Engine, req *http.Request) bodyRe
 				out.engineErr = reserveErr
 				return out
 			}
+			if len(out.body)+n > cap(out.body) {
+				out.body = growBody(out.body, maxBuf)
+			}
 			out.body = append(out.body, dst[:n]...)
 		}
 		if err == io.EOF {
@@ -285,6 +344,19 @@ func readBody(ctx context.Context, eng *engine.Engine, req *http.Request) bodyRe
 			return out
 		}
 	}
+}
+
+// growBody doubles the capacity of b, by at least readChunk, and stops at
+// maxBuf while len(b) is below it.
+// slices.Grow would round the doubled size up by the runtime's growth steps.
+func growBody(b []byte, maxBuf int64) []byte {
+	grow := max(readChunk, len(b))
+	if rem := maxBuf - int64(len(b)); rem > 0 && int64(grow) > rem {
+		grow = int(rem)
+	}
+	grown := make([]byte, len(b), len(b)+grow)
+	copy(grown, b)
+	return grown
 }
 
 // send forwards the request to the first target and wraps the response.
@@ -341,6 +413,15 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 			return nil, fmt.Errorf("sending request to %s: %w", target, err)
 		}
 		c.sess.RecordError(err)
+		if !d.SkipResponseProcessing {
+			// The response plugins get the status Envoy answers a failed upstream
+			// call with, so retry-avoidance-filter and endpoint-health-filter
+			// charge the pod.
+			c.sess.OnResponseHeaders(c.callCtx, engine.ResponseHeadersInput{
+				StatusCode:     http.StatusServiceUnavailable,
+				ServedEndpoint: target,
+			})
+		}
 		if c.grpc {
 			return c.grpcReply(codes.Unavailable, upstreamConnectError, nil), nil
 		}
@@ -387,6 +468,10 @@ func (c *call) outbound(d *engine.RoutingDecision, target string) (*http.Request
 	out.URL.Host = target
 	out.Host = ""
 	for _, k := range d.HeaderMutations.Remove {
+		if key, ok := inputControlKeys[k]; ok {
+			delete(out.Header, key)
+			continue
+		}
 		out.Header.Del(k)
 	}
 	for k, v := range d.HeaderMutations.Set {
@@ -490,6 +575,7 @@ func (c *call) reply(r *engine.LocalReply) *http.Response {
 	for k, v := range r.Headers {
 		h.Set(k, v)
 	}
+	c.setCorrelationHeaders(h)
 	return &http.Response{
 		Status:        strconv.Itoa(status) + " " + http.StatusText(status),
 		StatusCode:    status,
@@ -508,6 +594,7 @@ func (c *call) grpcReply(code codes.Code, msg string, headers map[string]string)
 	for k, v := range headers {
 		h.Set(k, v)
 	}
+	c.setCorrelationHeaders(h)
 	h.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
 	h.Set(grpcframe.HeaderStatus, strconv.FormatUint(uint64(code), 10))
 	if msg != "" {
@@ -521,6 +608,20 @@ func (c *call) grpcReply(code codes.Code, msg string, headers map[string]string)
 		Header:     h,
 		Body:       replyBody{bytes.NewReader(nil)},
 		Request:    c.req,
+	}
+}
+
+// setCorrelationHeaders writes the request ID and trace context onto a reply,
+// so an error the proxy answers itself carries what a routed response carries.
+// A value the reply already holds under either key is replaced, so the client
+// receives one of each.
+func (c *call) setCorrelationHeaders(h http.Header) {
+	requestID, traceparent := c.sess.CorrelationHeaders()
+	if requestID != "" {
+		h.Set(reqcommon.RequestIDHeaderKey, requestID)
+	}
+	if traceparent != "" {
+		h.Set(reqcommon.TraceparentHeaderKey, traceparent)
 	}
 }
 

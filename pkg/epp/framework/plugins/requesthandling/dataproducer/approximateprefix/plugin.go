@@ -180,7 +180,10 @@ func (p *dataProducer) snapshotState() prefixIndexState {
 
 // Produces returns the data produced by the plugin.
 func (p *dataProducer) Produces() map[plugin.DataKey]any {
-	out := map[plugin.DataKey]any{p.dk: attrprefix.PrefixCacheMatchInfo{}}
+	out := map[plugin.DataKey]any{
+		p.dk: attrprefix.PrefixCacheMatchInfo{},
+		prefixmetrics.OutcomeKey(p.typedName.Name): prefixmetrics.Outcome{},
+	}
 	if p.syncCrossReplicaState {
 		out[p.syncHashDK] = attrprefix.PrefixHashSet{}
 	}
@@ -436,7 +439,7 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 			matchedCount++
 			bestAvailable = max(bestAvailable, cachedTokens[j])
 		}
-		scratch.Reset(mb, totalBlocks, blockSize)
+		scratch.Reset(mb, totalBlocks, blockSize).WithCachedTokens(cachedTokens[j])
 		slot.Put(pod, &scratch)
 	}
 
@@ -750,12 +753,20 @@ func (p *dataProducer) PreRequest(ctx context.Context, request *fwksched.Inferen
 			bestAvailable = state.BestAvailableCachedTokens
 		}
 		modality, _ := mmobs.Summary(request)
-		prefixmetrics.RecordPrediction(p.typedName.Name, p.typedName.Type, role, modality, prefixmetrics.Prediction{
+		prediction := prefixmetrics.Prediction{
 			Selected:      selected,
 			BestPredicted: bestPredicted,
 			BestAvailable: bestAvailable,
 			PromptTokens:  request.Body.TokenizedRequest.TokenCount(),
-		})
+		}
+		prefixmetrics.RecordPrediction(p.typedName.Name, p.typedName.Type, role, modality, prediction)
+		o := prefixmetrics.Outcome{Prediction: prediction, BlockSize: blockSize}
+		if bestPredicted < bestAvailable {
+			for id, tokens := range state.PredictedCachedTokens {
+				o.AddHolder(datalayer.ID(id), tokens)
+			}
+		}
+		request.PutAttribute(prefixmetrics.OutcomeKey(p.typedName.Name), o)
 	}
 	return nil
 }
@@ -820,12 +831,12 @@ func (p *dataProducer) rollbackIndexUpdate(record *indexUpdateRecord) {
 // the stream ended before the model server produced a chunk: the director sets
 // StartOfStream on the final call only when no body chunk preceded it, and
 // once output exists the pod keeps the prefilled blocks, so the entries stay.
-// A response delivered in full can still carry an error status, which
-// TerminationCauseNatural does not distinguish, so the status header is read
-// as well.
+// An error status counts however the stream ended, including the status of an
+// error event or error item that followed output: the request failed, and a
+// retry of it is not routed as cached.
 func responseFailed(response *fwkrh.Response) bool {
-	if response.TerminationCause != "" && response.TerminationCause != fwkrh.TerminationCauseNatural {
-		return response.StartOfStream
+	if response.StartOfStream && response.TerminationCause != "" && response.TerminationCause != fwkrh.TerminationCauseNatural {
+		return true
 	}
 	status := response.Headers[reqcommon.PseudoHeaderStatus]
 	if status == "" {
@@ -1042,10 +1053,19 @@ func (p *dataProducer) makeserver(targetEndpoint endpointCapacity) server {
 // coarser granularity than the model server's true block size; a startup
 // warning is logged in newDataProducer when a configured value triggers the
 // override. See #1158.
+//
+// With autoTune, the block size comes from the first endpoint that reports
+// one, so an endpoint whose metrics have not been scraped yet does not decide
+// the block size for the request.
 func (p *dataProducer) GetBlockSize(endpoints []fwksched.Endpoint) int {
 	var m *datalayer.Metrics
-	if len(endpoints) > 0 {
-		m = endpoints[0].GetMetrics()
+	if p.config.AutoTune {
+		for _, ep := range endpoints {
+			if em := ep.GetMetrics(); reportedBlockSize(em) > 0 {
+				m = em
+				break
+			}
+		}
 	}
 	return p.blockSizeFor(m)
 }
@@ -1053,17 +1073,27 @@ func (p *dataProducer) GetBlockSize(endpoints []fwksched.Endpoint) int {
 // blockSizeFor is GetBlockSize for one endpoint's metrics, which may be nil.
 func (p *dataProducer) blockSizeFor(m *datalayer.Metrics) int {
 	blockSize := p.config.BlockSizeTokens
-	if p.config.AutoTune && m != nil {
-		if pmu := m.CachePrefixMatchUnit; pmu > 0 {
-			blockSize = pmu
-		} else if bs := m.CacheBlockSize; bs > 0 {
-			blockSize = bs
+	if p.config.AutoTune {
+		if r := reportedBlockSize(m); r > 0 {
+			blockSize = r
 		}
 	}
 	if blockSize < minBlockSizeTokens {
 		return minBlockSizeTokens
 	}
 	return blockSize
+}
+
+// reportedBlockSize returns the block size in tokens that m reports, or 0 if
+// it reports none.
+func reportedBlockSize(m *datalayer.Metrics) int {
+	if m == nil {
+		return 0
+	}
+	if m.CachePrefixMatchUnit > 0 {
+		return m.CachePrefixMatchUnit
+	}
+	return max(m.CacheBlockSize, 0)
 }
 
 // resolveMaxBlocks returns the per-request cap on hashed prefix blocks.

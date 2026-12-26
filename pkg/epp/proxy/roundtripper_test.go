@@ -72,35 +72,44 @@ var chatBody = []byte(`{"model":"client-model","messages":[{"role":"user","conte
 
 // director routes every call to pod and records what the session reports.
 type director struct {
-	pod       *fwkdl.EndpointMetadata
-	answer    int
-	err       error
-	incoming  string
-	target    string
-	set       map[string]string
-	drop      string
-	waitQueue bool
-	evictions *eviction.EvictionRegistry
+	pod           *fwkdl.EndpointMetadata
+	answer        int
+	answerHeaders map[string]string
+	err           error
+	incoming      string
+	target        string
+	set           map[string]string
+	drop          string
+	waitQueue     bool
+	evictions     *eviction.EvictionRegistry
 
-	mu         sync.Mutex
-	trusted    bool
-	headers    map[string]string
-	item       *fwkfc.EvictionItem
-	queueDone  bool
-	ends       int
-	cause      fwkrh.TerminationCause
-	grpcStatus string
-	traceID    string
-	baggage    string
+	mu            sync.Mutex
+	trusted       bool
+	headers       map[string]string
+	rawBody       []byte
+	onRequestHook func()
+	item          *fwkfc.EvictionItem
+	queueDone     bool
+	ends          int
+	cause         fwkrh.TerminationCause
+	respHeaders   map[string]string
+	grpcStatus    string
+	traceID       string
+	baggage       string
 }
 
 func (d *director) HandleRequest(ctx context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	d.mu.Lock()
 	d.trusted = reqCtx.TrustedCaller
 	d.headers = maps.Clone(reqCtx.Request.Headers)
+	d.rawBody = reqCtx.Request.RawBody
+	hook := d.onRequestHook
 	d.traceID = trace.SpanContextFromContext(ctx).TraceID().String()
 	d.baggage = baggage.FromContext(ctx).Member("tenant").Value()
 	d.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	if d.waitQueue {
 		<-ctx.Done()
 		d.mu.Lock()
@@ -118,6 +127,7 @@ func (d *director) HandleRequest(ctx context.Context, reqCtx *requestcontrol.Req
 	reqCtx.TargetPod = d.pod
 	reqCtx.TargetEndpoint = net.JoinHostPort(d.pod.Address, d.pod.Port)
 	reqCtx.AnswerStatus = d.answer
+	reqCtx.AnswerHeaders = d.answerHeaders
 	reqCtx.IncomingModelName = d.incoming
 	reqCtx.TargetModelName = d.target
 	reqCtx.FlowControlAdmitted = true
@@ -145,6 +155,7 @@ func (d *director) HandleResponseBody(_ context.Context, reqCtx *requestcontrol.
 		d.mu.Lock()
 		d.ends++
 		d.cause = reqCtx.TerminationCause
+		d.respHeaders = maps.Clone(reqCtx.Response.Headers)
 		d.grpcStatus = reqCtx.ResponseGRPCStatus
 		d.mu.Unlock()
 	}
@@ -186,7 +197,7 @@ func (modelsResponder) Respond(_ context.Context, line *fwkrh.RequestLine, _ []f
 	return &fwkrh.LocalResponse{Headers: map[string]string{"content-type": "application/json"}, Body: []byte(`{"data":[]}`)}, nil
 }
 
-func newRegistry(t *testing.T) *parsing.ParserRegistry {
+func newRegistry(t testing.TB) *parsing.ParserRegistry {
 	t.Helper()
 	r := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), passthrough.NewPassthroughParser()}, logr.Discard())
 	methods, err := reqcommon.NewGRPCMethodAllowlist([]string{grpcPath})
@@ -198,7 +209,7 @@ func newRegistry(t *testing.T) *parsing.ParserRegistry {
 	return r
 }
 
-func newEngine(t *testing.T, d *director, cfg engine.Config) *engine.Engine {
+func newEngine(t testing.TB, d *director, cfg engine.Config) *engine.Engine {
 	t.Helper()
 	deps := engine.Dependencies{
 		Config:         cfg,
@@ -281,22 +292,32 @@ func TestRoundTrip_LocalReplies(t *testing.T) {
 		Msg:     "no endpoints",
 		Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonNoEndpoints)},
 	}
+	const revisionHeader = "x-llm-d-disagg-revision"
+	condDecodeDeny := errcommon.Error{
+		Code:    errcommon.PreconditionFailed,
+		Msg:     "conditional-decode request received but no gate plugin is configured",
+		Headers: map[string]string{revisionHeader: "rev-b"},
+	}
 	tests := []struct {
-		name        string
-		grpc        bool
-		models      bool
-		answer      int
-		err         error
-		wantStatus  int
-		wantGRPC    codes.Code
-		wantDropped errcommon.RequestDroppedReason
-		wantBody    string
+		name          string
+		grpc          bool
+		models        bool
+		answer        int
+		answerHeaders map[string]string
+		err           error
+		wantStatus    int
+		wantGRPC      codes.Code
+		wantDropped   errcommon.RequestDroppedReason
+		wantRevision  string
+		wantBody      string
 	}{
 		{name: "models_get_http", models: true, wantStatus: http.StatusOK, wantBody: `{"data":[]}`},
-		{name: "gate_miss_http", answer: http.StatusNoContent, wantStatus: http.StatusNoContent},
+		{name: "gate_miss_http", answer: http.StatusNoContent, answerHeaders: map[string]string{revisionHeader: "rev-b"}, wantStatus: http.StatusNoContent, wantRevision: "rev-b"},
 		{name: "unclaimed_http", answer: http.StatusPreconditionFailed, wantStatus: http.StatusPreconditionFailed},
-		{name: "gate_miss_grpc", grpc: true, answer: http.StatusNoContent, wantStatus: http.StatusOK, wantGRPC: codes.FailedPrecondition},
+		{name: "gate_miss_grpc", grpc: true, answer: http.StatusNoContent, answerHeaders: map[string]string{revisionHeader: "rev-b"}, wantStatus: http.StatusOK, wantGRPC: codes.FailedPrecondition, wantRevision: "rev-b"},
 		{name: "unclaimed_grpc", grpc: true, answer: http.StatusPreconditionFailed, wantStatus: http.StatusOK, wantGRPC: codes.FailedPrecondition},
+		{name: "cond_decode_deny_http", err: condDecodeDeny, wantStatus: http.StatusPreconditionFailed, wantRevision: "rev-b"},
+		{name: "cond_decode_deny_grpc", grpc: true, err: condDecodeDeny, wantStatus: http.StatusOK, wantGRPC: codes.FailedPrecondition, wantRevision: "rev-b"},
 		{name: "saturated_http", err: saturated, wantStatus: http.StatusTooManyRequests, wantDropped: errcommon.RequestDroppedReasonSaturated},
 		{name: "saturated_grpc", grpc: true, err: saturated, wantStatus: http.StatusOK, wantGRPC: codes.ResourceExhausted, wantDropped: errcommon.RequestDroppedReasonSaturated},
 		{name: "no_endpoints_http", err: noEndpoints, wantStatus: http.StatusServiceUnavailable, wantDropped: errcommon.RequestDroppedReasonNoEndpoints},
@@ -305,7 +326,7 @@ func TestRoundTrip_LocalReplies(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			d := &director{pod: &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"}, answer: tc.answer, err: tc.err}
+			d := &director{pod: &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"}, answer: tc.answer, answerHeaders: tc.answerHeaders, err: tc.err}
 			pods := &countingTransport{}
 			rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{PodTransport: pods})
 
@@ -328,6 +349,7 @@ func TestRoundTrip_LocalReplies(t *testing.T) {
 			assert.Same(t, req, resp.Request)
 			assert.Zero(t, pods.calls.Load())
 			assert.Equal(t, string(tc.wantDropped), resp.Header.Get(errcommon.RequestDroppedReasonHeaderKey))
+			assert.Equal(t, tc.wantRevision, resp.Header.Get(revisionHeader))
 			if tc.grpc {
 				assert.Equal(t, grpcframe.MediaType, resp.Header.Get(reqcommon.HeaderContentType))
 				assert.Equal(t, strconv.Itoa(int(tc.wantGRPC)), resp.Header.Get(grpcframe.HeaderStatus))
@@ -350,11 +372,16 @@ func TestRoundTrip_DialError(t *testing.T) {
 	require.NoError(t, ln.Close())
 
 	tests := []struct {
-		name string
-		grpc bool
+		name      string
+		grpc      bool
+		websocket bool
+		// wantHeaders are the response headers the plugins see at end of stream.
+		wantHeaders map[string]string
+		wantCause   fwkrh.TerminationCause
 	}{
-		{name: "http_returns_error"},
-		{name: "grpc_returns_unavailable", grpc: true},
+		{name: "http_returns_error", wantHeaders: map[string]string{reqcommon.PseudoHeaderStatus: "503"}, wantCause: fwkrh.TerminationCauseError},
+		{name: "grpc_returns_unavailable", grpc: true, wantHeaders: map[string]string{reqcommon.PseudoHeaderStatus: "503"}, wantCause: fwkrh.TerminationCauseError},
+		{name: "skipped_response_stays_unobserved", websocket: true, wantCause: fwkrh.TerminationCauseNotObserved},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -362,8 +389,13 @@ func TestRoundTrip_DialError(t *testing.T) {
 			d := &director{pod: podEndpoint(t, addr)}
 			rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{PodTransport: h2cTransport(t)})
 			req := newRequest(t.Context(), t, http.MethodPost, chatPath, chatBody)
-			if tc.grpc {
+			switch {
+			case tc.grpc:
 				req = newGRPCRequest(t.Context(), t)
+			case tc.websocket:
+				req = newRequest(t.Context(), t, http.MethodGet, wsPath+"?model=m", nil)
+				req.Header.Set("Upgrade", "websocket")
+				req.Header.Set("Connection", "Upgrade")
 			}
 			resp, err := rt.RoundTrip(req)
 			if resp != nil {
@@ -372,7 +404,8 @@ func TestRoundTrip_DialError(t *testing.T) {
 
 			ends, cause := d.ended()
 			assert.Equal(t, 1, ends)
-			assert.Equal(t, fwkrh.TerminationCauseError, cause)
+			assert.Equal(t, tc.wantCause, cause)
+			assert.Equal(t, tc.wantHeaders, d.respHeaders)
 			if !tc.grpc {
 				var opErr *net.OpError
 				require.ErrorAs(t, err, &opErr)
@@ -553,6 +586,26 @@ func TestRoundTrip_HeaderTimeoutWaitingOnPod(t *testing.T) {
 		ends, cause := d.ended()
 		assert.Equal(t, 1, ends)
 		assert.Equal(t, fwkrh.TerminationCauseError, cause, "a hung pod is not a client disconnect")
+		assert.Empty(t, d.respHeaders, "the timeout also covers the queue wait, so it is not the pod's 503")
+	})
+}
+
+func TestRoundTrip_CallerCancelWaitingOnPod(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		d := &director{pod: &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"}}
+		rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{PodTransport: blockingTransport{}})
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+
+		resp, err := rt.RoundTrip(newRequest(ctx, t, http.MethodPost, chatPath, chatBody)) //nolint:bodyclose // a cancelled call returns no response
+
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Nil(t, resp)
+		ends, cause := d.ended()
+		assert.Equal(t, 1, ends)
+		assert.Equal(t, fwkrh.TerminationCauseClientDisconnect, cause)
+		assert.Empty(t, d.respHeaders, "a caller that left does not count against the pod")
 	})
 }
 
@@ -612,12 +665,17 @@ func TestRoundTrip_RequestBodyLimits(t *testing.T) {
 		name          string
 		cfg           engine.Config
 		unknownLength bool
+		segments      [][]byte
 		wantStatus    int
 	}{
 		{name: "declared_length_over_size_limit", cfg: engine.Config{MaxRequestBodySize: 16}, wantStatus: http.StatusRequestEntityTooLarge},
 		{name: "unknown_length_over_size_limit", cfg: engine.Config{MaxRequestBodySize: 16}, unknownLength: true, wantStatus: http.StatusRequestEntityTooLarge},
 		{name: "declared_length_over_budget", cfg: engine.Config{MaxRequestBodySize: 1 << 10, RequestBodyMemoryLimit: 16}, wantStatus: http.StatusTooManyRequests},
 		{name: "unknown_length_over_budget", cfg: engine.Config{MaxRequestBodySize: 1 << 10, RequestBodyMemoryLimit: 16}, unknownLength: true, wantStatus: http.StatusTooManyRequests},
+		{name: "single_segment_over_size_limit", cfg: engine.Config{MaxRequestBodySize: 16}, segments: [][]byte{chatBody}, wantStatus: http.StatusRequestEntityTooLarge},
+		{name: "multi_segment_over_size_limit", cfg: engine.Config{MaxRequestBodySize: 16}, segments: [][]byte{chatBody[:16], chatBody[16:]}, wantStatus: http.StatusRequestEntityTooLarge},
+		{name: "single_segment_over_budget", cfg: engine.Config{MaxRequestBodySize: 1 << 10, RequestBodyMemoryLimit: 16}, segments: [][]byte{chatBody}, wantStatus: http.StatusTooManyRequests},
+		{name: "multi_segment_over_budget", cfg: engine.Config{MaxRequestBodySize: 1 << 10, RequestBodyMemoryLimit: 16}, segments: [][]byte{chatBody[:16], chatBody[16:]}, wantStatus: http.StatusTooManyRequests},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -631,6 +689,9 @@ func TestRoundTrip_RequestBodyLimits(t *testing.T) {
 				// One byte per read, so the budget holds a partial reservation at the rejection.
 				req.Body = io.NopCloser(iotest.OneByteReader(bytes.NewReader(chatBody)))
 				req.ContentLength, req.GetBody = -1, nil
+			}
+			if tc.segments != nil {
+				reqcommon.SetInProcessSegmentedBody(req, tc.segments)
 			}
 
 			resp, err := rt.RoundTrip(req)
@@ -697,6 +758,363 @@ func TestRoundTrip_EvictionBeforeResponseHeaders(t *testing.T) {
 			}
 			_, cause := d.ended()
 			assert.Equal(t, fwkrh.TerminationCauseEvicted, cause)
+			assert.Empty(t, d.respHeaders, "an evicted request does not count against the pod")
+		})
+	}
+}
+
+func TestReadBody_BufferCapacity(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name          string
+		size          int
+		maxBodySize   int
+		contentLength int64
+		wantCap       int
+	}{
+		{name: "declared_length", size: 3 << 20, contentLength: 3 << 20, wantCap: 3 << 20},
+		{name: "unknown_length_fills_buffer", size: 2 << 20, contentLength: -1, wantCap: 2 << 20},
+		{name: "unknown_length_at_size_limit", size: 3 << 20, maxBodySize: 3 << 20, contentLength: -1, wantCap: 3<<20 + 1},
+		{name: "zero_length_fills_buffer", size: 2 << 20, contentLength: 0, wantCap: 2 << 20},
+		{name: "zero_length_at_size_limit", size: 3 << 20, maxBodySize: 3 << 20, contentLength: 0, wantCap: 3<<20 + 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			eng := engine.NewWithDependencies(engine.Dependencies{Config: engine.Config{MaxRequestBodySize: tc.maxBodySize}})
+			data := make([]byte, tc.size)
+			for i := range data {
+				data[i] = byte(i % 251)
+			}
+			req := &http.Request{Body: io.NopCloser(bytes.NewReader(data)), ContentLength: tc.contentLength}
+
+			r := readBody(t.Context(), eng, req)
+			require.NoError(t, r.engineErr)
+			require.NoError(t, r.readErr)
+
+			assert.Len(t, r.body, tc.size)
+			assert.True(t, bytes.Equal(data, r.body), "body contents differ")
+			assert.Equal(t, tc.wantCap, cap(r.body))
+		})
+	}
+}
+
+type singleReadEOFBody struct {
+	data []byte
+	done bool
+}
+
+func (b *singleReadEOFBody) Read(p []byte) (int, error) {
+	if b.done {
+		return 0, io.EOF
+	}
+	b.done = true
+	return copy(p, b.data), io.EOF
+}
+
+func (*singleReadEOFBody) Close() error { return nil }
+
+func TestReadBody_LazyProbeAllocation(t *testing.T) {
+	eng := engine.NewWithDependencies(engine.Dependencies{})
+	data := bytes.Repeat([]byte("x"), 4<<10)
+	body := &singleReadEOFBody{data: data}
+	req := http.Request{Body: body, ContentLength: int64(len(data))}
+	ctx := t.Context()
+
+	var got bodyRead
+	allocs := testing.AllocsPerRun(100, func() {
+		body.done = false
+		got = readBody(ctx, eng, &req)
+	})
+	require.NoError(t, got.engineErr)
+	require.NoError(t, got.readErr)
+	require.Len(t, got.body, len(data))
+	assert.Equal(t, 1.0, allocs)
+
+	// Three probe reads (at 0, readChunk, and 2*readChunk) share one 1-byte
+	// slice alongside the readChunk and 2*readChunk buffer allocations.
+	chunked := bytes.Repeat([]byte("x"), 2*readChunk)
+	br := bytes.NewReader(chunked)
+	chunkReq := http.Request{Body: io.NopCloser(br), ContentLength: -1}
+	reuseAllocs := testing.AllocsPerRun(100, func() {
+		br.Reset(chunked)
+		got = readBody(ctx, eng, &chunkReq)
+	})
+	require.NoError(t, got.engineErr)
+	require.NoError(t, got.readErr)
+	require.Len(t, got.body, len(chunked))
+	assert.Equal(t, 3.0, reuseAllocs)
+}
+
+func TestReadBody_DeclaredLengthOverSizeLimit(t *testing.T) {
+	t.Parallel()
+	const limit = 2 << 20
+	eng := engine.NewWithDependencies(engine.Dependencies{Config: engine.Config{MaxRequestBodySize: limit}})
+	req := &http.Request{Body: io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("x"), 3<<20))), ContentLength: 3 << 20}
+
+	r := readBody(t.Context(), eng, req)
+	var engineErr errcommon.Error
+	require.ErrorAs(t, r.engineErr, &engineErr)
+	assert.Equal(t, errcommon.PayloadTooLarge, engineErr.Code)
+	assert.Equal(t, limit+1, cap(r.body))
+}
+
+func BenchmarkReadBody(b *testing.B) {
+	for _, tc := range []struct {
+		name          string
+		size          int
+		unknownLength bool
+	}{
+		{name: "declared_16mib", size: 16 << 20},
+		{name: "declared_64mib", size: 64 << 20},
+		{name: "unknown_64mib", size: 64 << 20, unknownLength: true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			eng := engine.NewWithDependencies(engine.Dependencies{Config: engine.Config{MaxRequestBodySize: 128 << 20, RequestBodyMemoryLimit: 256 << 20}})
+			data := bytes.Repeat([]byte("x"), tc.size)
+			b.ReportAllocs()
+			for b.Loop() {
+				req := &http.Request{Body: io.NopCloser(bytes.NewReader(data)), ContentLength: int64(tc.size)}
+				if tc.unknownLength {
+					req.ContentLength = -1
+				}
+				r := readBody(b.Context(), eng, req)
+				if r.engineErr != nil || r.readErr != nil || len(r.body) != tc.size {
+					b.Fatalf("readBody: %v %v %d", r.engineErr, r.readErr, len(r.body))
+				}
+				eng.RequestBodyBudget().Release(r.reserved)
+			}
+		})
+	}
+}
+
+type podFunc func(*http.Request) (*http.Response, error)
+
+func (f podFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestRoundTrip_SingleSegmentZeroCopyUnderBudget(t *testing.T) {
+	t.Parallel()
+	payload := append(append([]byte(`{"model":"m","messages":[{"role":"user","content":"`), bytes.Repeat([]byte("a"), 8192)...), []byte(`"}]}`)...)
+	var gotBody []byte
+	var gotCL int64
+	budgetAtUpstream := int64(-1)
+	var eng *engine.Engine
+	pod := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		budgetAtUpstream = eng.RequestBodyBudget().UsedBytes()
+		gotCL = r.ContentLength
+		gotBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[]}`))
+	}))
+	defer pod.Close()
+
+	d := &director{pod: podEndpoint(t, pod.Listener.Addr().String())}
+	eng = newEngine(t, d, engine.Config{
+		MaxRequestBodySize:     len(payload),
+		RequestBodyMemoryLimit: int64(len(payload)),
+	})
+	budgetDuringHandle := int64(-1)
+	d.onRequestHook = func() {
+		budgetDuringHandle = eng.RequestBodyBudget().UsedBytes()
+	}
+
+	rt := NewRoundTripper(eng, Config{PodTransport: pod.Client().Transport})
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://gateway"+chatPath, nil)
+	require.NoError(t, err)
+	reqcommon.SetInProcessSegmentedBody(req, [][]byte{payload})
+
+	resp, err := rt.RoundTrip(req)
+	require.NoError(t, err)
+	_, err = io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, int64(len(payload)), gotCL)
+	require.Equal(t, payload, gotBody)
+	require.Equal(t, int64(len(payload)), budgetDuringHandle, "single-segment body must reserve its length during parse")
+	require.Zero(t, budgetAtUpstream, "reservation must be released before the upstream send")
+	require.Zero(t, eng.RequestBodyBudget().UsedBytes())
+	d.mu.Lock()
+	raw := d.rawBody
+	d.mu.Unlock()
+	require.Len(t, raw, len(payload))
+	require.Same(t, &payload[0], &raw[0], "single-segment body must reach the director without a copy")
+	_, unread := reqcommon.SegmentedBody(req)
+	require.True(t, unread, "the proxy must not read the original body")
+}
+
+func TestRoundTrip_MultiSegmentJoinsUnderBudgetAndReplaysSegments(t *testing.T) {
+	t.Parallel()
+	var gotBody []byte
+	var gotCL int64
+	budgetAtUpstream := int64(-1)
+	var eng *engine.Engine
+	pod := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		budgetAtUpstream = eng.RequestBodyBudget().UsedBytes()
+		gotCL = r.ContentLength
+		gotBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[]}`))
+	}))
+	defer pod.Close()
+
+	d := &director{pod: podEndpoint(t, pod.Listener.Addr().String())}
+	eng = newEngine(t, d, engine.Config{
+		MaxRequestBodySize:     1 << 20,
+		RequestBodyMemoryLimit: 1 << 20,
+	})
+	budgetDuringHandle := int64(-1)
+	d.onRequestHook = func() {
+		budgetDuringHandle = eng.RequestBodyBudget().UsedBytes()
+	}
+
+	rt := NewRoundTripper(eng, Config{PodTransport: pod.Client().Transport})
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://gateway"+chatPath, nil)
+	require.NoError(t, err)
+	total := reqcommon.SetInProcessSegmentedBody(req, [][]byte{chatBody[:24], chatBody[24:]})
+
+	resp, err := rt.RoundTrip(req)
+	require.NoError(t, err)
+	_, err = io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, total, gotCL)
+	require.Equal(t, chatBody, gotBody)
+	require.Equal(t, total, budgetDuringHandle, "joined multi-segment body must reserve its length during parse")
+	require.Zero(t, budgetAtUpstream, "reservation must be released before the upstream send")
+	require.Zero(t, eng.RequestBodyBudget().UsedBytes())
+	_, unread := reqcommon.SegmentedBody(req)
+	require.True(t, unread, "the proxy must not re-read the original segments")
+}
+
+func TestRoundTrip_SegmentedBodyCanceledCaller(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		segs [][]byte
+	}{
+		{name: "single_segment", segs: [][]byte{chatBody}},
+		{name: "multi_segment", segs: [][]byte{chatBody[:24], chatBody[24:]}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := &director{pod: &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"}}
+			pods := &countingTransport{}
+			eng := newEngine(t, d, engine.Config{MaxRequestBodySize: 1 << 10, RequestBodyMemoryLimit: int64(len(chatBody))})
+			rt := NewRoundTripper(eng, Config{PodTransport: pods})
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://gateway"+chatPath, nil)
+			require.NoError(t, err)
+			reqcommon.SetInProcessSegmentedBody(req, tc.segs)
+
+			resp, err := rt.RoundTrip(req)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			require.ErrorIs(t, err, context.Canceled)
+			d.mu.Lock()
+			raw := d.rawBody
+			d.mu.Unlock()
+			require.Nil(t, raw, "a canceled call must not reach the director")
+			require.Zero(t, pods.calls.Load())
+			require.Zero(t, eng.RequestBodyBudget().UsedBytes())
+		})
+	}
+}
+
+func TestLoadSegmentedBody_SingleNonEmptySegmentInPlace(t *testing.T) {
+	t.Parallel()
+	eng := engine.NewWithDependencies(engine.Dependencies{Config: engine.Config{MaxRequestBodySize: 1 << 10}})
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://gateway"+chatPath, reqcommon.NewSegmentsReader([][]byte{nil, chatBody}))
+	require.NoError(t, err)
+	req.ContentLength = int64(len(chatBody))
+	segs, ok := reqcommon.SegmentedBody(req)
+	require.True(t, ok)
+
+	c := &call{rt: NewRoundTripper(eng, Config{}), req: req}
+	require.NoError(t, c.loadSegmentedBody(segs))
+	require.Len(t, c.body, len(chatBody))
+	require.Same(t, &chatBody[0], &c.body[0], "the only non-empty segment must be used without a copy")
+}
+
+func TestLoadSegmentedBody_BudgetExhaustedAfterHeaderCheck(t *testing.T) {
+	t.Parallel()
+	eng := engine.NewWithDependencies(engine.Dependencies{Config: engine.Config{
+		MaxRequestBodySize:     1 << 10,
+		RequestBodyMemoryLimit: int64(len(chatBody)),
+	}})
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://gateway"+chatPath, nil)
+	require.NoError(t, err)
+	reqcommon.SetInProcessSegmentedBody(req, [][]byte{chatBody})
+	require.NoError(t, eng.CheckRequestBodyHeaderLimits(map[string]string{"content-length": strconv.Itoa(len(chatBody))}))
+	budget := eng.RequestBodyBudget()
+	require.True(t, budget.TryReserve(1), "another call reserves one byte after the header check")
+	defer budget.Release(1)
+	segs, ok := reqcommon.SegmentedBody(req)
+	require.True(t, ok)
+
+	c := &call{rt: NewRoundTripper(eng, Config{}), req: req}
+	err = c.loadSegmentedBody(segs)
+
+	var got errcommon.Error
+	require.ErrorAs(t, err, &got)
+	require.Equal(t, errcommon.ResourceExhausted, got.Code)
+	require.Zero(t, c.reserved)
+	require.Nil(t, c.body)
+	require.Equal(t, int64(1), budget.UsedBytes(), "the other call's reservation must remain")
+}
+
+func BenchmarkRoundTrip_SegmentedBody(b *testing.B) {
+	for _, tc := range []struct {
+		name  string
+		size  int
+		split bool
+	}{
+		{name: "single_64kib", size: 64 << 10},
+		{name: "single_16mib", size: 16 << 20},
+		{name: "multi_64kib", size: 64 << 10, split: true},
+		{name: "multi_16mib", size: 16 << 20, split: true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			payload := append(append([]byte(`{"model":"m","messages":[{"role":"user","content":"`), bytes.Repeat([]byte("a"), tc.size)...), []byte(`"}]}`)...)
+			segs := [][]byte{payload}
+			if tc.split {
+				segs = [][]byte{payload[:len(payload)/2], payload[len(payload)/2:]}
+			}
+			pod := podFunc(func(r *http.Request) (*http.Response, error) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(bytes.NewReader([]byte(`{"choices":[]}`))),
+				}, nil
+			})
+			d := &director{pod: &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"}}
+			eng := newEngine(b, d, engine.Config{MaxRequestBodySize: 64 << 20, RequestBodyMemoryLimit: 256 << 20})
+			rt := NewRoundTripper(eng, Config{PodTransport: pod})
+			b.SetBytes(int64(len(payload)))
+			b.ReportAllocs()
+			for b.Loop() {
+				req, err := http.NewRequestWithContext(b.Context(), http.MethodPost, "http://gateway"+chatPath, nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				reqcommon.SetInProcessSegmentedBody(req, segs)
+				resp, err := rt.RoundTrip(req)
+				if err != nil {
+					b.Fatal(err)
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					b.Fatalf("status = %d", resp.StatusCode)
+				}
+			}
 		})
 	}
 }

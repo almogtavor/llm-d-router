@@ -18,8 +18,10 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -51,6 +53,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/decisionhistory"
 )
 
@@ -67,6 +70,7 @@ type Dependencies struct {
 	Responders               []fwkrh.Responder
 	PluginHandle             fwkplugin.HandlePlugins
 	DecisionRecorder         *decisionhistory.Recorder
+	CaptureRecorder          *capture.Recorder
 	ReadinessCheckers        []fwkplugin.ReadinessChecker
 	EndpointsReady           func() bool
 	SpanKind                 trace.SpanKind
@@ -85,10 +89,11 @@ type Engine struct {
 	priorityBandControlPlane         contracts.PriorityBandControlPlane
 	pluginHandle                     fwkplugin.HandlePlugins
 	decisionRecorder                 *decisionhistory.Recorder
+	captureRecorder                  *capture.Recorder
 	readinessCheckers                []fwkplugin.ReadinessChecker
 	protocolSupporters               []AppProtocolSupporter
 	endpointsReady                   func() bool
-	sessionDeps                      SessionDeps
+	sessionDeps                      SessionDeps // set once: every Session reads it in place, so never write it later
 	maxRequestBodySize               int
 	requestBodyMemoryLimit           int64
 	requestBodyBudget                *RequestBodyBudget
@@ -110,6 +115,7 @@ type Engine struct {
 	featureGates                     []string
 	watchConfigFile                  bool
 	started                          atomic.Bool
+	configSnapshot                   atomic.Pointer[json.RawMessage] // redacted; set by New and after each applied reload
 }
 
 // NewWithDependencies wraps already-assembled Endpoint Picker dependencies in an Engine.
@@ -133,6 +139,7 @@ func NewWithDependencies(deps Dependencies) *Engine {
 		priorityBandControlPlane: deps.PriorityBandControlPlane,
 		pluginHandle:             deps.PluginHandle,
 		decisionRecorder:         deps.DecisionRecorder,
+		captureRecorder:          deps.CaptureRecorder,
 		readinessCheckers:        slices.Clone(deps.ReadinessCheckers),
 		protocolSupporters:       supporters,
 		endpointsReady:           deps.EndpointsReady,
@@ -147,6 +154,8 @@ func NewWithDependencies(deps Dependencies) *Engine {
 			EmitEndpointScores:          deps.Config.EmitEndpointScores,
 			ToolCallingTelemetryEnabled: deps.Config.EnableToolCallingTelemetry,
 			ForwardInputControlHeaders:  deps.ForwardInputControlHeaders,
+			RequestIDResponseHeader:     deps.Config.EnableRequestIDResponseHeader,
+			TraceparentResponseHeader:   deps.Config.EnableTraceparentResponseHeader,
 		},
 		maxRequestBodySize:               deps.Config.MaxRequestBodySize,
 		requestBodyMemoryLimit:           deps.Config.RequestBodyMemoryLimit,
@@ -258,7 +267,7 @@ func (e *Engine) SetupWithManager(mgr ctrl.Manager, controllerCfg controller.Con
 }
 
 // Start runs the engine's serving background loops and blocks until ctx ends.
-// In RunModeNonK8s, Start also runs polling sources, endpoint and peer discovery,
+// In RunModeNonK8s, Start also runs polling sources, endpoint discovery,
 // cross-replica syncing, and the config file watcher when enabled. Subsequent
 // or concurrent calls after the first Start wait until ctx ends without
 // restarting background loops.
@@ -299,29 +308,11 @@ func (e *Engine) startNonK8s(ctx context.Context) error {
 		}
 	}
 
-	// The syncers get the peer set before they start, as in SetupWithManager.
-	var runPeerDiscovery func(context.Context) error
-	if e.rawConfig != nil && e.PluginHandle() != nil {
-		var err error
-		runPeerDiscovery, err = peerDiscoveryRunner(e.PluginHandle(), e.rawConfig, e.gknn.Namespace, RunModeNonK8s, e.logger, e.flowControlSyncer)
-		if err != nil {
-			return err
-		}
-	}
-
 	eg, egCtx := errgroup.WithContext(ctx)
 	if e.watchConfigFile && e.reloadableScheduler != nil {
 		eg.Go(func() error {
 			if err := e.runConfigWatcher(egCtx); err != nil {
 				return fmt.Errorf("config-watcher: %w", err)
-			}
-			return nil
-		})
-	}
-	if runPeerDiscovery != nil {
-		eg.Go(func() error {
-			if err := runPeerDiscovery(egCtx); err != nil {
-				return fmt.Errorf("peer-discovery: %w", err)
 			}
 			return nil
 		})
@@ -375,6 +366,41 @@ func (e *Engine) startCrossReplica() {
 	}
 }
 
+// CloseCrossReplicaSyncers gives syncers up to one second to notify peers.
+// Call it after requests drain and before canceling the serving context.
+func CloseCrossReplicaSyncers(handle fwkplugin.Handle) {
+	if handle == nil {
+		return
+	}
+	servingCtx := handle.Context()
+	if servingCtx == nil || servingCtx.Err() != nil {
+		return
+	}
+	// Data layer and flow control may use separate syncers. Give both the
+	// same shutdown window even when one has an unresponsive peer.
+	ctx, cancel := context.WithTimeout(servingCtx, time.Second)
+	defer cancel()
+	plugins := handle.GetAllPlugins()
+	done := make(chan struct{}, len(plugins))
+	pending := 0
+	for _, p := range plugins {
+		if closer, ok := p.(fwkdl.CrossReplicaCloser); ok {
+			pending++
+			go func() {
+				closer.Close(ctx)
+				done <- struct{}{}
+			}()
+		}
+	}
+	for range pending {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
 func (e *Engine) runConfigWatcher(ctx context.Context) error {
 	var profiles []configapiv1.SchedulingProfile
 	if e.rawConfig != nil {
@@ -389,12 +415,15 @@ func (e *Engine) runConfigWatcher(ctx context.Context) error {
 		PluginHandle:        e.PluginHandle(),
 		Scheduler:           e.reloadableScheduler,
 		DecisionRecorder:    e.decisionRecorder,
+		OnReload:            e.publishReloadedConfig,
 	})
 }
 
 // AdminHandlers returns the transport-neutral HTTP debug and inspection handlers
 // keyed by URL path for whichever backing components are configured. Callers
 // decide which paths to expose (for example gating /v1/endpoints on a flag).
+// The scheduling capture paths start and stop captures and serve request IDs,
+// so a caller that sets a capture recorder must authenticate their clients.
 func (e *Engine) AdminHandlers() map[string]http.Handler {
 	handlers := make(map[string]http.Handler, 3)
 	if e.pluginHandle != nil {
@@ -410,12 +439,15 @@ func (e *Engine) AdminHandlers() map[string]http.Handler {
 	if e.decisionRecorder != nil {
 		handlers[SchedulingDecisionsDebugPath] = NewSchedulingDecisionsDebugHandler(e.decisionRecorder)
 	}
+	if e.captureRecorder != nil {
+		maps.Copy(handlers, schedulingCaptureHandlers(e.captureRecorder))
+	}
 	return handlers
 }
 
 // NewSession opens a transport-neutral Session bound to ctx.
 func (e *Engine) NewSession(ctx context.Context) *Session {
-	return NewSession(ctx, e.sessionDeps)
+	return newSession(ctx, &e.sessionDeps)
 }
 
 // MaxRequestBodySize returns the configured per-request body limit in bytes (0 means unlimited).

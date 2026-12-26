@@ -20,7 +20,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"time"
 
 	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -51,6 +53,8 @@ type DecodeStep struct {
 	// delivery its forced replies take.
 	budget   *forceStreamBudget
 	delivery forceStreamDelivery
+	// headerTimeout is pipeline.decode_header_timeout (see SetDecodeHeaderTimeout).
+	headerTimeout time.Duration
 }
 
 func NewDecodeStep(gwClient *gateway.Client, params map[string]any) (pipeline.Step, error) {
@@ -84,6 +88,9 @@ func NewDecodeStep(gwClient *gateway.Client, params map[string]any) (pipeline.St
 
 func (s *DecodeStep) Name() string { return DecodeStepName }
 
+// KVConnectorName returns the resolved KV connector name.
+func (s *DecodeStep) KVConnectorName() string { return s.kv.Name() }
+
 func (s *DecodeStep) enableForceStream(budget *forceStreamBudget, delivery forceStreamDelivery) {
 	s.budget, s.delivery = budget, delivery
 }
@@ -95,9 +102,32 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 	case *pipeline.VLLMGRPCRequest:
 		return s.executeVLLMGRPC(ctx, reqCtx, g)
 	}
+	requestCtx := ctx
+	ps := reqCtx.SGLangHTTPPrefillStream
+	decodeSucceeded := false
+	if ps != nil {
+		decodeCtx, cancelDecode := context.WithCancelCause(ctx)
+		defer cancelDecode(nil)
+		ps.OnFailure(cancelDecode)
+		ctx = decodeCtx
+		defer func() {
+			if !decodeSucceeded || requestCtx.Err() != nil {
+				ps.Close()
+				return
+			}
+			ps.DetachRequestContext()
+			select {
+			case <-ps.Done():
+			default:
+				time.AfterFunc(sglangPrefillGrace, ps.Close)
+			}
+		}()
+	}
 	logger := log.FromContext(ctx).WithName(DecodeStepName)
 
-	if err := s.prepareDecodeBody(ctx, reqCtx); err != nil {
+	err := s.prepareDecodeBody(ctx, reqCtx)
+	reqCtx.SGLangHTTPPrefillStream = nil
+	if err != nil {
 		return err
 	}
 	parity, injectedUsage := setupParity(DecodeStepName, s.promptTokenParity, logger, reqCtx, reqCtx.Body)
@@ -119,7 +149,7 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 			// An SGLang decode server has no local-prefill path, so a fallback could
 			// not recompute a prompt whose handoff the forced attempt used.
 			if s.kv.Name() != kv.SGLang {
-				leg := forceStreamLeg{step: DecodeStepName, upstream: coordmetrics.UpstreamDecode}
+				leg := forceStreamLeg{step: DecodeStepName, upstream: coordmetrics.UpstreamDecode, headerTimeout: s.headerTimeout}
 				var sent bool
 				var err error
 				result, sent, err = tryForceStream(callCtx, logger, s.gwClient, s.budget, s.delivery, leg, reqCtx, reqCtx.Body, shape, parity)
@@ -154,7 +184,13 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 
 	logger.V(logutil.DEFAULT).Info("sending request", "path", reqCtx.OriginalPath, "stream", reqCtx.Stream)
 
-	proxyReq, err := newDecodeProxyRequest(callCtx, logger, DecodeStepName, reqCtx, s.gwClient, reqCtx.Body, nil)
+	sendCtx := callCtx
+	// SGLang sends the headers with the first token, and its decode runs
+	// alongside prefill, so there the wait would include the whole prefill.
+	if reqCtx.Stream && ps == nil {
+		sendCtx = withDecodeHeaderTimeout(callCtx, s.headerTimeout)
+	}
+	proxyReq, err := newDecodeProxyRequest(sendCtx, logger, DecodeStepName, reqCtx, s.gwClient, reqCtx.Body, nil)
 	if err != nil {
 		return err
 	}
@@ -177,7 +213,12 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 		// the body before the tail are already on the wire.
 		logger.Error(err, "flushing the rewritten usage block failed: client received a partial response")
 	}
-	return out.streamedError(DecodeStepName)
+	if out.Cancelled != nil && ps != nil && requestCtx.Err() == nil {
+		return context.Cause(ctx)
+	}
+	err = out.streamedError(DecodeStepName)
+	decodeSucceeded = err == nil
+	return err
 }
 
 // kvHandoffReplaySafe reports whether a decode body's kv_transfer_params may be
@@ -209,11 +250,20 @@ func (s *DecodeStep) prepareDecodeBody(ctx context.Context, reqCtx *pipeline.Req
 			kvParams[reqcommon.FieldPromptTokenIDs] = reqCtx.TokenIDs
 		}
 		reqCtx.Body[reqcommon.FieldKVTransferParams] = kvParams
+	case reqcommon.APITypeSGLangGenerate:
+		if s.kv.Name() != kv.SGLang {
+			return fmt.Errorf("decode: SGLang HTTP Generate requires %s connector, got %s", kv.SGLang, s.kv.Name())
+		}
+		maps.Copy(reqCtx.Body, kvParams)
 	case reqcommon.APITypeVLLMGenerate:
 		reqCtx.Body[reqcommon.FieldKVTransferParams] = kvParams
 	case reqcommon.APITypeCompletions:
-		reqCtx.Body[reqcommon.FieldKVTransferParams] = kvParams
-		if len(reqCtx.TokenIDs) > 0 {
+		if reqCtx.SGLangHTTPPrefillStream != nil && s.kv.Name() == kv.SGLang {
+			maps.Copy(reqCtx.Body, kvParams)
+		} else {
+			reqCtx.Body[reqcommon.FieldKVTransferParams] = kvParams
+		}
+		if forwardsCompletionsTokenIDs(reqCtx) {
 			reqCtx.Body[reqcommon.FieldPrompt] = reqCtx.TokenIDs
 		}
 	default:

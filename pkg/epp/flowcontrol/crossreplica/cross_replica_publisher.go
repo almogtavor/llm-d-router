@@ -32,7 +32,12 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
-	"github.com/llm-d/llm-d-router/pkg/epp/statesync"
+)
+
+const (
+	defaultCrossReplicaSyncInterval   = 200 * time.Millisecond
+	defaultCrossReplicaPublishTimeout = time.Second
+	publishFailureLogInterval         = 30 * time.Second
 )
 
 // crossReplicaSource is one kind of local state the publisher shares.
@@ -123,10 +128,10 @@ func newPublisher(
 	clk clock.WithTicker,
 ) *Publisher {
 	if interval <= 0 {
-		interval = statesync.DefaultSyncInterval
+		interval = defaultCrossReplicaSyncInterval
 	}
 	if publishTimeout <= 0 {
-		publishTimeout = statesync.DefaultPublishTimeout
+		publishTimeout = defaultCrossReplicaPublishTimeout
 	}
 	for _, src := range sources {
 		metrics.InitCrossReplicaPublishMetrics(string(src.spec.StateKey))
@@ -137,7 +142,7 @@ func newPublisher(
 		interval:       interval,
 		publishTimeout: publishTimeout,
 		clock:          clk,
-		failureLog:     rate.Sometimes{Interval: statesync.PublishFailureLogInterval},
+		failureLog:     rate.Sometimes{Interval: publishFailureLogInterval},
 	}
 }
 
