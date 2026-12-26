@@ -24,6 +24,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -144,13 +145,13 @@ type InferenceRequestBody struct {
 	RawBody []byte `json:"-"`
 	// RenderRequest bypasses token production while retaining model routing.
 	RenderRequest bool `json:"-"`
-	// TokenizedRequest contains parser-derived tokenization results when available.
-	// It is nil when the request was not already tokenized.
-	TokenizedRequest *TokenizedRequest `json:"-"`
-
 	// Stream indicates whether the request specifies a streaming response (e.g., via a stream field).
 	// This typically implies the model server's response will be streamed.
 	Stream bool `json:"-"`
+
+	// TokenizedRequest contains parser-derived tokenization results when available.
+	// It is nil when the request was not already tokenized.
+	TokenizedRequest *TokenizedRequest `json:"-"`
 
 	// MaxOutputTokens is the client-requested cap on generated output tokens,
 	// normalized across APIs (OpenAI max_tokens / max_completion_tokens, Anthropic
@@ -158,6 +159,10 @@ type InferenceRequestBody struct {
 	// It is nil when the client did not specify a cap. Consumers such as output
 	// token estimators use it as an upper bound. Derived, not round-tripped.
 	MaxOutputTokens *int64 `json:"-"`
+
+	// OutputChoiceCount is the number of parallel chat completions. Zero
+	// means a single completion. MaxOutputTokens applies to each choice.
+	OutputChoiceCount int `json:"-"`
 
 	// Model is the incoming client-facing model name extracted by the parser, empty
 	// if absent. Not round-tripped; the forwarded model lives in Payload.
@@ -178,6 +183,14 @@ type InferenceRequestBody struct {
 	// true themselves; it is not inferred or enforced -- see MutatePayloadMap for the one
 	// in-place-edit case the codebase needs today.
 	Mutated bool
+	// TruncatePromptTokens reports that the parsed request specifies a non-null
+	// truncate_prompt_tokens parameter, including on parsers that keep Payload
+	// as PayloadBytes or PayloadProto rather than PayloadMap.
+	TruncatePromptTokens bool `json:"-"`
+	// HasMedia reports that the parsed request carries multimodal inputs even
+	// when no content hash or UUID could be extracted into MultiModalFeatures
+	// (for example raw image_data on native generate endpoints).
+	HasMedia bool `json:"-"`
 }
 
 // WirePayload is the body used for both rendering and forwarding.
@@ -208,10 +221,11 @@ func (b *InferenceRequestBody) MutatePayloadMap(fn func(PayloadMap)) {
 // left out unless it is added here.
 func (b *InferenceRequestBody) ResponsePhaseView() *InferenceRequestBody {
 	return &InferenceRequestBody{
-		TokenizedRequest: b.TokenizedRequest,
-		Stream:           b.Stream,
-		MaxOutputTokens:  b.MaxOutputTokens,
-		Model:            b.Model,
+		TokenizedRequest:  b.TokenizedRequest,
+		Stream:            b.Stream,
+		MaxOutputTokens:   b.MaxOutputTokens,
+		OutputChoiceCount: b.OutputChoiceCount,
+		Model:             b.Model,
 	}
 }
 
@@ -238,6 +252,13 @@ type TokenizedRequest struct {
 	// thinking, reasoning and tool_choice), so consumers must not forward the
 	// IDs as authoritative.
 	LegacyTranslated bool
+	// PromptTokenScale maps byte-estimated pseudo-tokens in Prompts to estimated
+	// real engine prompt tokens when token-producer's estimate calibration is
+	// enabled. Non-positive or non-finite values mean both unscaled (1.0) and
+	// ineligible for calibration observation (for example pre-tokenized,
+	// multimodal, truncated, or non-LLM requests). Read via
+	// EffectivePromptTokenScale.
+	PromptTokenScale float64
 }
 
 // PromptTokens bundles the token IDs and multimodal features for a single
@@ -278,6 +299,15 @@ func (tp *TokenizedRequest) MaxPromptTokenCount() int {
 		n = max(n, len(p.TokenIDs))
 	}
 	return n
+}
+
+// EffectivePromptTokenScale returns PromptTokenScale when finite and positive,
+// or 1.0 otherwise.
+func (tp *TokenizedRequest) EffectivePromptTokenScale() float64 {
+	if tp == nil || tp.PromptTokenScale <= 0 || math.IsNaN(tp.PromptTokenScale) || math.IsInf(tp.PromptTokenScale, 0) {
+		return 1.0
+	}
+	return tp.PromptTokenScale
 }
 
 // MultiModalFeature holds all data needed for prefix-cache scoring of a single
@@ -354,9 +384,16 @@ func parseArrayInput(v []any, errorPrefix string) (arrayInputResult, error) {
 
 func (p *Prompt) UnmarshalJSON(data []byte) error {
 	*p = Prompt{}
-	if tokenIDs, ok := parseCanonicalTokenIDArrays(data); ok {
+	tokenIDs, ok, err := parseCanonicalTokenIDArrays(data)
+	if ok {
 		p.TokenIDs = tokenIDs
 		return nil
+	}
+	if err != nil {
+		// The scanner read far enough to know data opens with a number:
+		// the []any decode below rejects the same element with this error, so
+		// return it without the decode's per-token allocation.
+		return fmt.Errorf("prompt: %w", err)
 	}
 
 	var raw any
@@ -425,6 +462,8 @@ func (p Prompt) IsEmpty() bool {
 type CompletionsRequest struct {
 	// Prompt is the prompt(s) sent in the request body.
 	Prompt Prompt `json:"prompt"`
+	// HasPromptEmbeds reports whether the request includes embedding input.
+	HasPromptEmbeds bool `json:"-"`
 	// CacheSalt is an optional request parameter to isolate prefix caches for security reasons.
 	CacheSalt string `json:"cache_salt,omitempty"`
 	// Echo is kept raw so a malformed value does not fail request parsing.
@@ -629,9 +668,15 @@ type EmbeddingsInput struct {
 
 func (e *EmbeddingsInput) UnmarshalJSON(data []byte) error {
 	*e = EmbeddingsInput{}
-	if tokenIDs, ok := parseCanonicalTokenIDArrays(data); ok {
+	tokenIDs, ok, err := parseCanonicalTokenIDArrays(data)
+	if ok {
 		e.TokenIDs = tokenIDs
 		return nil
+	}
+	if err != nil {
+		// As in Prompt.UnmarshalJSON: the []any decode below rejects the
+		// same element with this error.
+		return fmt.Errorf("embeddings input: %w", err)
 	}
 
 	var raw any
@@ -702,7 +747,7 @@ func (e *EmbeddingsRequest) UnmarshalJSON(data []byte) error {
 		embeddingsRequest
 		Input json.RawMessage `json:"input"`
 	}
-	if err := json.Unmarshal(data, &req); err != nil {
+	if err := UnmarshalExactCase(data, &req); err != nil {
 		return err
 	}
 	*e = EmbeddingsRequest(req.embeddingsRequest)
@@ -735,7 +780,7 @@ func (m *EmbeddingsMessages) UnmarshalJSON(data []byte) error {
 	}
 	if len(first) > 0 && first[0] == '[' {
 		var batch [][]Message
-		if err := json.Unmarshal(data, &batch); err != nil {
+		if err := UnmarshalExactCase(data, &batch); err != nil {
 			return err
 		}
 		for i, conversation := range batch {
@@ -747,7 +792,7 @@ func (m *EmbeddingsMessages) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 	var conversation []Message
-	if err := json.Unmarshal(data, &conversation); err != nil {
+	if err := UnmarshalExactCase(data, &conversation); err != nil {
 		return err
 	}
 	*m = nil
@@ -838,7 +883,7 @@ func (i *ImagesGenerationsRequest) UnmarshalJSON(data []byte) error {
 		Resolution json.RawMessage `json:"resolution"`
 		Layers     json.RawMessage `json:"layers"`
 	}{imageRequest: (*imageRequest)(i)}
-	if err := json.Unmarshal(data, &aux); err != nil {
+	if err := UnmarshalExactCase(data, &aux); err != nil {
 		return err
 	}
 	i.Resolution = optionalInt64(aux.Resolution)
@@ -1021,12 +1066,20 @@ type generateRequestCanonicalTokenIDs struct {
 
 func (t *generateRequestCanonicalTokenIDs) UnmarshalJSON(data []byte) error {
 	t.Seen = true
-	tokenIDs, ok := ParseCanonicalTokenIDs(data)
-	if !ok {
-		return errNonCanonicalTokenIDs
+	tokenIDs, ok, err := parseCanonicalTokenIDs(data, true)
+	if ok {
+		t.Values = tokenIDs
+		return nil
 	}
-	t.Values = tokenIDs
-	return nil
+	if err != nil {
+		// An array that opens with a number holds no other shape; the
+		// fallback rejects the same element with this error.
+		return fmt.Errorf("token_ids: %w", err)
+	}
+	// token_ids is one list, so an array of arrays is not a value this field
+	// holds even when its numbers are readable; an empty array and a payload
+	// of another shape are the fallback's to read.
+	return errNonCanonicalTokenIDs
 }
 
 type generateRequestFastWire struct {
@@ -1062,11 +1115,21 @@ func (r *GenerateRequest) String() string {
 
 func (r *GenerateRequest) UnmarshalJSON(data []byte) error {
 	var raw generateRequestFastWire
-	if err := json.Unmarshal(data, &raw); err == nil && raw.TokenIDs.Seen {
+	err := UnmarshalExactCase(data, &raw)
+	if err == nil && raw.TokenIDs.Seen {
 		r.CacheSalt = raw.CacheSalt
 		r.TokenIDs = raw.TokenIDs.Values
 		r.setGenerateRequestFeatures(raw.Features)
 		return nil
+	}
+	// A token_ids array that opens with a number and holds an invalid element
+	// is rejected the way the fallback rejects it. Return the error without
+	// the []any fallback, keeping the cache_salt the decode read beside it;
+	// every other error keeps the fallback.
+	var invalid *invalidTokenIDsError
+	if errors.As(err, &invalid) {
+		r.CacheSalt = raw.CacheSalt
+		return err
 	}
 	return r.unmarshalJSONFallback(data)
 }
@@ -1077,7 +1140,7 @@ func (r *GenerateRequest) unmarshalJSONFallback(data []byte) error {
 		CacheSalt string        `json:"cache_salt,omitempty"`
 		Features  *wireFeatures `json:"features,omitempty"`
 	}
-	if err := json.Unmarshal(data, &raw); err != nil {
+	if err := UnmarshalExactCase(data, &raw); err != nil {
 		return err
 	}
 	r.CacheSalt = raw.CacheSalt
@@ -1118,6 +1181,16 @@ type ConversationItem struct {
 	Content any `json:"content,omitempty"`
 }
 
+// NonEmptyJSON reports whether a JSON field is present, non-null, and not "".
+type NonEmptyJSON bool
+
+// UnmarshalJSON inspects b in place without copying the underlying slice.
+func (n *NonEmptyJSON) UnmarshalJSON(b []byte) error {
+	trimmed := bytes.TrimSpace(b)
+	*n = NonEmptyJSON(len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && !bytes.Equal(trimmed, []byte(`""`)))
+	return nil
+}
+
 // Message represents a single message in a chat-completions request.
 type Message struct {
 	// Role is the message Role, optional values are 'user', 'assistant', ...
@@ -1126,6 +1199,10 @@ type Message struct {
 	Content Content `json:"content"`
 	// ToolCalls contains assistant tool calls for chat template rendering.
 	ToolCalls []any `json:"tool_calls,omitempty"`
+	// ReasoningContent and Reasoning record whether optional replayed reasoning
+	// fields are present and non-empty without copying their payloads.
+	ReasoningContent NonEmptyJSON `json:"reasoning_content,omitempty"`
+	Reasoning        NonEmptyJSON `json:"reasoning,omitempty"`
 }
 
 type Content struct {
@@ -1166,6 +1243,18 @@ var exactCaseOptions = jsonv2.JoinOptions(
 	jsontext.AllowDuplicateNames(true),
 	jsontext.AllowInvalidUTF8(true),
 )
+
+// exactCaseV1Options keep encoding/json semantics and error types but match
+// object keys with exact case.
+var exactCaseV1Options = jsonv2.JoinOptions(json.DefaultOptionsV1(), jsonv2.MatchCaseInsensitiveNames(false))
+
+// UnmarshalExactCase decodes data into v as encoding/json does, with the same
+// error types and fields, except that object keys match struct fields with
+// exact case, as vLLM reads them. With encoding/json a case-variant key such
+// as "Messages" after "messages" would replace the value vLLM serves.
+func UnmarshalExactCase(data []byte, v any) error {
+	return jsonv2.Unmarshal(data, v, exactCaseV1Options)
+}
 
 // UnmarshalJSON reads the keys of a part with exact case, as vLLM does.
 // encoding/json matches keys case-insensitively, so a part with both "type"
@@ -1335,7 +1424,7 @@ type AnthropicContent struct {
 func (ac *AnthropicContent) UnmarshalJSON(data []byte) error {
 	if trimmed := bytes.TrimLeft(data, " \t\r\n"); len(trimmed) > 0 && trimmed[0] == '[' {
 		var blocks []AnthropicContentBlock
-		if err := json.Unmarshal(data, &blocks); err != nil {
+		if err := UnmarshalExactCase(data, &blocks); err != nil {
 			return err
 		}
 		ac.Structured = blocks
@@ -1414,7 +1503,7 @@ func (b AnthropicContentBlock) ImageSource() *AnthropicImageSource {
 		return nil
 	}
 	var src *AnthropicImageSource
-	if err := json.Unmarshal(b.Source, &src); err != nil {
+	if err := UnmarshalExactCase(b.Source, &src); err != nil {
 		return nil
 	}
 	return src

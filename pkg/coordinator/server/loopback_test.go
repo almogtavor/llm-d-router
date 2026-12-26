@@ -24,12 +24,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/health/grpc_health_v1"
 
@@ -93,6 +95,11 @@ func loopbackConfig(frontend string) config.ServerConfig {
 
 func newLoopbackServer(t *testing.T, cfg config.ServerConfig, steps ...pipeline.Step) *Server {
 	t.Helper()
+	// server.loopback requires at least one pipeline step. Supply a placeholder
+	// when the test exercises only the frontend proxy or callback listener.
+	if len(steps) == 0 {
+		steps = []pipeline.Step{stubStep{name: "decode"}}
+	}
 	gw := gateway.New(config.GatewayConfig{Address: stubGatewayURL})
 	srv, err := New(cfg, pipeline.New(steps), gw, WithWorkerProtocol(config.WorkerProtocolGRPC))
 	require.NoError(t, err)
@@ -117,6 +124,7 @@ func TestNew_RejectsInvalidLoopback(t *testing.T) {
 		{"same_port", "vllm", "127.0.0.1:8000", "127.0.0.1:8000", "grpc", "distinct"},
 		{"frontend_on_metrics_port", "vllm", "127.0.0.1:9090", "127.0.0.1:8081", "grpc", "metrics_port"},
 		{"http_workers", "vllm", "127.0.0.1:8000", "127.0.0.1:8081", "http", "worker_protocol"},
+		{"no_steps", "vllm", "127.0.0.1:8000", "127.0.0.1:8081", "grpc", "pipeline step"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := config.ServerConfig{
@@ -145,7 +153,7 @@ func TestNew_LoopbackPublicListener(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := loopbackConfig("127.0.0.1:8080")
 			cfg.ListenAddr = tc.listenAddr
-			_, err := New(cfg, pipeline.New(nil), gw, WithWorkerProtocol(config.WorkerProtocolGRPC))
+			_, err := New(cfg, pipeline.New([]pipeline.Step{stubStep{name: "decode"}}), gw, WithWorkerProtocol(config.WorkerProtocolGRPC))
 			if tc.conflict {
 				require.ErrorContains(t, err, "server.listen_addr")
 				return
@@ -214,7 +222,6 @@ func TestLoopbackIngress(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, tc.path+"/", strings.NewReader(tc.body))
 			req.Header.Set(reqcommon.RequestIDHeaderKey, "bad id")
 			req.Header.Set(reqcommon.EPPProfileHeaderKey, "decode")
-			req.Header.Set(reqcommon.RenderFingerprintHeaderKey, "spoofed")
 			req.Header.Set("Accept-Encoding", "gzip, br")
 			req.Header.Set("Connection", "X-Private")
 			req.Header.Set("X-Private", "secret")
@@ -230,8 +237,45 @@ func TestLoopbackIngress(t *testing.T) {
 			require.True(t, reqcommon.ValidRequestID(headers.Get(reqcommon.RequestIDHeaderKey)))
 			require.Empty(t, headers.Get(reqcommon.EPPProfileHeaderKey))
 			require.Empty(t, headers.Get("X-Private"))
-			require.Empty(t, headers.Get(reqcommon.RenderFingerprintHeaderKey))
 			require.Equal(t, "gzip, br", headers.Get("Accept-Encoding"))
+		})
+	}
+}
+
+// The frontend answers Expect with a 1xx response, after which ReverseProxy
+// clears the response headers set so far.
+func TestLoopbackInformationalResponseKeepsRequestID(t *testing.T) {
+	for _, engine := range []string{config.LoopbackEngineVLLM, config.LoopbackEngineSGLang} {
+		t.Run(engine, func(t *testing.T) {
+			frontend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Empty(t, r.Header.Get("Expect"))
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.WriteHeader(http.StatusEarlyHints)
+				w.Header().Set(reqcommon.RequestIDHeaderKey, r.Header.Get(reqcommon.RequestIDHeaderKey))
+			}))
+			t.Cleanup(frontend.Close)
+			cfg := loopbackConfig(frontend.Listener.Addr().String())
+			protocol := config.WorkerProtocolGRPC
+			if engine == config.LoopbackEngineSGLang {
+				cfg.Loopback.Engine, protocol = engine, config.WorkerProtocolHTTP
+			}
+			srv, err := New(cfg, pipeline.New([]pipeline.Step{stubStep{name: "decode"}}),
+				gateway.NewWithTransport(&http.Transport{}, stubGatewayURL), WithWorkerProtocol(protocol))
+			require.NoError(t, err)
+
+			// httptest.ResponseRecorder records a 1xx as the final status.
+			public := httptest.NewServer(srv.httpServer.Handler)
+			t.Cleanup(public.Close)
+
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, public.URL+reqcommon.PathChatCompletions, strings.NewReader(`{"model":"m"}`))
+			require.NoError(t, err)
+			req.Header.Set(reqcommon.RequestIDHeaderKey, "client-id")
+			req.Header.Set("Expect", "100-continue")
+			resp, err := public.Client().Do(req)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			require.Equal(t, []string{"client-id"}, resp.Header.Values(reqcommon.RequestIDHeaderKey))
 		})
 	}
 }
@@ -261,6 +305,7 @@ func TestLoopbackFrontendErrors(t *testing.T) {
 			req.Header.Set(reqcommon.RequestIDHeaderKey, "req-1")
 			lines := handlerLogLines(t, func() { srv.httpServer.Handler.ServeHTTP(rec, req) })
 			require.Equal(t, tc.status, rec.Code)
+			require.Equal(t, []string{"req-1"}, rec.Header().Values(reqcommon.RequestIDHeaderKey))
 			require.JSONEq(t, tc.wantBody, rec.Body.String())
 			requireFrontendError(t, reg, lines, "req-1", tc.wantCode, "frontend request failed")
 		})
@@ -316,7 +361,7 @@ func TestLoopbackExcludesFrontendTimeFromOverhead(t *testing.T) {
 			return nil, net.ErrClosed
 		}}
 		gw := gateway.NewWithTransport(transport, stubGatewayURL)
-		srv, err := New(loopbackConfig("127.0.0.1:8000"), pipeline.New(nil), gw, WithWorkerProtocol(config.WorkerProtocolGRPC))
+		srv, err := New(loopbackConfig("127.0.0.1:8000"), pipeline.New([]pipeline.Step{stubStep{name: "decode"}}), gw, WithWorkerProtocol(config.WorkerProtocolGRPC))
 		require.NoError(t, err)
 
 		require.Equal(t, http.StatusBadGateway, postInference(t, srv).Code)
@@ -491,4 +536,80 @@ func TestLoopbackDrain(t *testing.T) {
 	require.ErrorIs(t, waitLoopback(ctx, t, done), http.ErrServerClosed)
 	require.Error(t, waitLoopback(ctx, t, watchDone))
 	require.NoError(t, ctx.Err())
+}
+
+type loopbackRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f loopbackRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestLoopbackInProcessGatewayRequiresFrontendTransport(t *testing.T) {
+	frontend, _ := newCapturingUpstream(t, http.StatusOK, "frontend")
+	gw := gateway.NewWithRoundTripper(loopbackRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody, Request: r}, nil
+	}), "http://epp.local")
+	cfg := loopbackConfig(frontend.Listener.Addr().String())
+	p := pipeline.New([]pipeline.Step{stubStep{name: "decode"}})
+
+	_, err := New(cfg, p, gw, WithWorkerProtocol(config.WorkerProtocolGRPC))
+	require.ErrorContains(t, err, "WithFrontendTransport")
+
+	_, err = New(cfg, p, gw, WithWorkerProtocol(config.WorkerProtocolGRPC), WithFrontendTransport(nil))
+	require.ErrorContains(t, err, "WithFrontendTransport")
+}
+
+func TestLoopbackInProcessGatewayUsesFrontendTransport(t *testing.T) {
+	frontend, capture := newCapturingUpstream(t, http.StatusCreated, "frontend")
+	var gatewayHits atomic.Int32
+	gw := gateway.NewWithRoundTripper(loopbackRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		gatewayHits.Add(1)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("gateway")),
+			Request:    r,
+		}, nil
+	}), "http://epp.local")
+
+	baseTransport := &http.Transport{}
+	t.Cleanup(baseTransport.CloseIdleConnections)
+	var frontendHits atomic.Int32
+	frontendRT := loopbackRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		frontendHits.Add(1)
+		return baseTransport.RoundTrip(r)
+	})
+
+	srv, err := New(
+		loopbackConfig(frontend.Listener.Addr().String()),
+		pipeline.New([]pipeline.Step{stubStep{name: "decode"}}),
+		gw,
+		WithWorkerProtocol(config.WorkerProtocolGRPC),
+		WithFrontendTransport(frontendRT),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, srv.Shutdown(context.Background()))
+	})
+
+	const body = `{"model":"m","messages":[{"role":"user","content":"hi"}]}`
+	rec := httptest.NewRecorder()
+	srv.httpServer.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(body)))
+
+	require.Equal(t, http.StatusCreated, rec.Code)
+	require.Equal(t, "frontend", rec.Body.String())
+	require.Equal(t, int32(1), frontendHits.Load())
+	require.Zero(t, gatewayHits.Load())
+	method, path, _, _, gotBody := capture.get()
+	require.Equal(t, http.MethodPost, method)
+	require.Equal(t, reqcommon.PathChatCompletions, path)
+	require.Equal(t, body, string(gotBody))
+
+	// Passthrough requests use the in-process gateway transport.
+	passRec := httptest.NewRecorder()
+	srv.httpServer.Handler.ServeHTTP(passRec, httptest.NewRequest(http.MethodGet, reqcommon.PathModels, nil))
+	require.Equal(t, http.StatusOK, passRec.Code)
+	require.Equal(t, "gateway", passRec.Body.String())
+	require.Equal(t, int32(1), frontendHits.Load())
+	require.Equal(t, int32(1), gatewayHits.Load())
 }
