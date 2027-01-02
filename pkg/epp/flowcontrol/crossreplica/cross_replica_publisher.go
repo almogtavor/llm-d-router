@@ -32,12 +32,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
-)
-
-const (
-	defaultCrossReplicaSyncInterval   = 200 * time.Millisecond
-	defaultCrossReplicaPublishTimeout = time.Second
-	publishFailureLogInterval         = 30 * time.Second
+	"github.com/llm-d/llm-d-router/pkg/epp/statesync"
 )
 
 // crossReplicaSource is one kind of local state the publisher shares.
@@ -129,6 +124,9 @@ func recentWaitTotals() map[int]waitTotals {
 			w := totals[priority]
 			w.sum += t.Sum
 			w.count += t.Count
+			if outcome == types.QueueOutcomeEvictedContextCancelled {
+				w.cancelledSum, w.cancelledCount = t.Sum, t.Count
+			}
 			totals[priority] = w
 		}
 	}
@@ -142,10 +140,10 @@ func newPublisher(
 	clk clock.WithTicker,
 ) *Publisher {
 	if interval <= 0 {
-		interval = defaultCrossReplicaSyncInterval
+		interval = statesync.DefaultSyncInterval
 	}
 	if publishTimeout <= 0 {
-		publishTimeout = defaultCrossReplicaPublishTimeout
+		publishTimeout = statesync.DefaultPublishTimeout
 	}
 	for _, src := range sources {
 		metrics.InitCrossReplicaPublishMetrics(string(src.spec.StateKey))
@@ -156,7 +154,7 @@ func newPublisher(
 		interval:       interval,
 		publishTimeout: publishTimeout,
 		clock:          clk,
-		failureLog:     rate.Sometimes{Interval: publishFailureLogInterval},
+		failureLog:     rate.Sometimes{Interval: statesync.PublishFailureLogInterval},
 	}
 }
 
@@ -266,12 +264,8 @@ func (e *replicasExporter) export(ctx context.Context, logger logr.Logger, p *Pu
 	}
 	current := map[string]bool{}
 	for _, band := range snapshot.Bands {
-		recentWait := 0.0
-		if band.WaitCount > 0 {
-			recentWait = band.WaitSum / float64(band.WaitCount)
-		}
 		id := strconv.Itoa(band.Priority)
-		e.record(id, e.poolName, float64(band.Requests), recentWait, band.LastDispatch, band.PredictedWait)
+		e.record(id, e.poolName, float64(band.Requests), band.recentWait(), band.LastDispatch, band.PredictedWait)
 		current[id] = true
 	}
 	for id := range e.exported {

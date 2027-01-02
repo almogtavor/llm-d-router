@@ -27,18 +27,21 @@ import (
 )
 
 const (
-	priorityBandSnapshotStateKeyPrefix = "flowcontrol-priorityband-snapshot:"
+	PriorityBandSnapshotStateKeyPrefix = "flowcontrol-priorityband-snapshot:"
 	// snapshotID is the one ID every replica publishes its snapshot under, so the syncer holds the
 	// peers' snapshots even for bands this replica does not have.
 	snapshotID = "all"
 )
 
 // waitTotals are the queue time and count of the requests that left the queue since this process
-// started, dispatched or expired, and when the last one was dispatched.
+// started (dispatched, expired or cancelled), the cancelled part of them, and when the last one was
+// dispatched.
 type waitTotals struct {
-	sum   float64
-	count uint64
-	last  time.Time
+	sum            float64
+	count          uint64
+	cancelledSum   float64
+	cancelledCount uint64
+	last           time.Time
 }
 
 // waitSample is a band's totals at one publish cycle.
@@ -48,16 +51,29 @@ type waitSample struct {
 }
 
 // bandState is one priority band of a snapshot: the requests held now, the queue time and count of
-// the requests that left the queue in the last types.RecentWaitWindow, when one was last
-// dispatched (Unix seconds, 0 when never), and the predicted wait in seconds of a request arriving
-// now from the flow controller's drain estimate (0 when there is none). Fields are exported for gob.
+// the requests that left the queue in the last types.RecentWaitWindow, the cancelled part of them,
+// when one was last dispatched (Unix seconds, 0 when never), and the predicted wait in seconds of a
+// request arriving now from the flow controller's drain estimate (0 when there is none). Fields are
+// exported for gob; a replica without the cancelled fields decodes as no cancels.
 type bandState struct {
-	Priority      int
-	Requests      uint64
-	WaitSum       float64
-	WaitCount     uint64
-	LastDispatch  float64
-	PredictedWait float64
+	Priority       int
+	Requests       uint64
+	WaitSum        float64
+	WaitCount      uint64
+	CancelledSum   float64
+	CancelledCount uint64
+	LastDispatch   float64
+	PredictedWait  float64
+}
+
+// recentWait is the band's mean recent wait, 0 when nothing left the queue. It runs on the sum over
+// the replicas, so cancels are kept or dropped for the fleet as a whole.
+func (b bandState) recentWait() float64 {
+	sum, count := types.RecentWaitTotals(b.WaitSum, float64(b.WaitCount), b.CancelledSum, float64(b.CancelledCount))
+	if count == 0 {
+		return 0
+	}
+	return sum / count
 }
 
 // bandSnapshot is every priority band of a replica, sorted by priority so it encodes the same way
@@ -112,7 +128,9 @@ func (w *waitWindows) refresh(now time.Time, priorities []int) {
 		for len(samples) > 2 && !samples[1].at.After(now.Add(-types.RecentWaitWindow)) {
 			samples = samples[1:]
 		}
-		value.WaitSum, value.WaitCount = cur.sum-samples[0].sum, cur.count-samples[0].count
+		base := samples[0]
+		value.WaitSum, value.WaitCount = cur.sum-base.sum, cur.count-base.count
+		value.CancelledSum, value.CancelledCount = cur.cancelledSum-base.cancelledSum, cur.cancelledCount-base.cancelledCount
 		w.history[priority], values[priority] = samples, value
 	}
 	w.values = values
@@ -143,7 +161,7 @@ func newPriorityBandSnapshotSource(registry bandOccupancy, scope string, totals 
 	windows := &waitWindows{totals: totals, queueWait: queueWait}
 	return &crossReplicaSource{
 		spec: fwkdl.CrossReplicaSpec{
-			StateKey:  fwkdl.StateKey(priorityBandSnapshotStateKeyPrefix + scope),
+			StateKey:  fwkdl.StateKey(PriorityBandSnapshotStateKeyPrefix + scope),
 			Read:      func(string) fwkdl.Cloneable { return windows.snapshot(registry) },
 			Aggregate: aggregateBandSnapshot,
 		},
@@ -169,6 +187,8 @@ func aggregateBandSnapshot(values []any) any {
 			total.Requests = saturatingAdd(total.Requests, b.Requests)
 			total.WaitSum += b.WaitSum
 			total.WaitCount = saturatingAdd(total.WaitCount, b.WaitCount)
+			total.CancelledSum += b.CancelledSum
+			total.CancelledCount = saturatingAdd(total.CancelledCount, b.CancelledCount)
 			total.LastDispatch = max(total.LastDispatch, b.LastDispatch)
 			total.PredictedWait = max(total.PredictedWait, b.PredictedWait)
 			byPriority[b.Priority] = total

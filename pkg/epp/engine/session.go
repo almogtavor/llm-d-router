@@ -49,16 +49,21 @@ import (
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/sglangwire"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/vllmwire"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/toolcalling"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	"github.com/llm-d/llm-d-router/pkg/common/usage"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
@@ -99,8 +104,9 @@ var (
 	eppOwnedHeaderList        = sets.List(eppOwnedHeaders)
 	internalRoutingHeaderList = sets.List(request.InternalRoutingHeaders)
 
-	serverSpanStartOpts = []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindServer)}
-	sessionTracerCache  atomic.Pointer[cachedTracer]
+	serverSpanStartOpts   = []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindServer)}
+	internalSpanStartOpts = []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindInternal)}
+	sessionTracerCache    atomic.Pointer[cachedTracer]
 )
 
 type cachedTracer struct {
@@ -153,6 +159,8 @@ type SessionDeps struct {
 	EmitEndpointScores          bool
 	ToolCallingTelemetryEnabled bool
 	ForwardInputControlHeaders  bool
+	RequestIDResponseHeader     bool
+	TraceparentResponseHeader   bool
 }
 
 // RequestHeadersInput carries the transport-neutral view of incoming request headers.
@@ -167,6 +175,10 @@ type RequestHeadersInput struct {
 	IsWebSocket   bool // takes precedence over HasBody == false
 	IsGRPC        bool // true when the transport detected a gRPC request across all header lines
 	TrustedCaller bool // true when the transport adapter vouches for caller trust
+
+	// OmitRoutingTargets leaves RoutingDecision.Targets nil for adapters
+	// that route using the destination header.
+	OmitRoutingTargets bool
 }
 
 // HeaderAction reports whether the session needs the request body before routing.
@@ -232,8 +244,10 @@ type BodyMode int
 
 const (
 	BodyModeStream BodyMode = iota // process each chunk (SSE, gRPC)
-	BodyModeBuffer                 // the engine needs the full body
-	BodyModeOpaque                 // forward with no copy and no parse
+	// BodyModeBuffer means the session buffers chunks until endOfStream.
+	// The adapter withholds output until io.EOF only when LengthChanges is true.
+	BodyModeBuffer
+	BodyModeOpaque // forward with no copy and no parse
 )
 
 // ResponseHeaderAction describes header mutations and body handling for a response.
@@ -241,11 +255,13 @@ type ResponseHeaderAction struct {
 	Mutations       HeaderMutations
 	BodyMode        BodyMode
 	LengthChanges   bool // the engine rewrites the body, so Content-Length is stale
+	FinishOnClose   bool // defer end-of-stream completion until caller closes the response body
 	DynamicMetadata *structpb.Struct
 }
 
 // Session is the transport-neutral state machine for one inference request.
-// Only one goroutine may call methods on a Session at a time.
+// Only one goroutine may call methods on a Session at a time. Create one with
+// Engine.NewSession or NewSession; the zero value is not usable.
 type Session struct {
 	requestcontrol.RequestContext
 
@@ -253,7 +269,8 @@ type Session struct {
 	req  requestcontrol.Request
 	resp requestcontrol.Response
 
-	deps SessionDeps
+	// deps is shared by every Session of an Engine and is never written.
+	deps *SessionDeps
 
 	ctx         context.Context
 	cancelCause context.CancelCauseFunc
@@ -265,7 +282,6 @@ type Session struct {
 	xRequestID string
 	lastErr    error
 
-	apiSurface                 reqcommon.APISurface
 	lastChunkReceivedTimestamp time.Time
 	responseStatusCode         string
 	requestDroppedReason       errcommon.RequestDroppedReason
@@ -277,6 +293,7 @@ type Session struct {
 	sseSalvage               *usageSalvager
 	salvagedUsage            *fwkrequest.Usage
 	salvagedCompletionTokens int
+	sseObserver              *usage.SSEResponseObserver
 
 	usageFrames            usageFrameFilter
 	modelRewriter          *modelNameRewriter
@@ -300,8 +317,10 @@ type Session struct {
 	synthesizedReqMethod string
 	synthesizedReqPath   string
 
-	// Pack 1-byte fields together to keep Session compact.
+	// Pack fields smaller than a word together to keep Session compact.
+	apiSurface                     reqcommon.APISurface
 	headersReceived                bool
+	omitRoutingTargets             bool
 	bodyReceived                   bool
 	answered                       bool
 	answeredLocal                  bool
@@ -313,6 +332,7 @@ type Session struct {
 	closed                         bool
 	evictionBound                  bool
 	sseLineDiscarding              bool
+	sseOpening                     reqcommon.SSEOpening
 	grpcStreamCorrupted            bool
 	toolCallingRequest             bool
 	toolCallingResponseEventStream bool
@@ -320,28 +340,33 @@ type Session struct {
 	toolCallingForwardedPresent    bool
 	toolCallingForwardedComplete   bool
 	toolCallingResponseRecorded    bool
-	hasInboundToolSnapshot         bool
 	opaqueResponse                 bool
+	requestIsGRPC                  bool
+	responseStatusFromTrailer      bool
+	responseRewriteState           uint8
 }
 
 // NewSession creates a Session whose Context derives from ctx. When
 // deps.EvictionLookup is non-nil, Context is cancelled on eviction or when
 // Close runs; otherwise Context returns ctx directly to avoid per-stream
 // cancelCtx overhead.
+//
+// NewSession copies deps to the heap. On a request path use
+// Engine.NewSession, which shares the engine's copy.
 func NewSession(ctx context.Context, deps SessionDeps) *Session {
-	sessCtx := ctx
-	var cancelCause context.CancelCauseFunc
-	if deps.EvictionLookup != nil {
-		sessCtx, cancelCause = context.WithCancelCause(ctx)
-	}
+	return newSession(ctx, &deps)
+}
+
+// newSession creates a Session that reads deps in place. The caller must not
+// change deps afterwards.
+func newSession(ctx context.Context, deps *SessionDeps) *Session {
 	s := &Session{
 		RequestContext: requestcontrol.RequestContext{
 			EmitEndpointScores: deps.EmitEndpointScores,
 		},
-		deps:        deps,
-		ctx:         sessCtx,
-		cancelCause: cancelCause,
-		apiSurface:  reqcommon.APISurfaceUnknown,
+		deps:       deps,
+		ctx:        ctx,
+		apiSurface: reqcommon.APISurfaceUnknown,
 	}
 	s.Request = &s.req
 	s.Response = &s.resp
@@ -352,7 +377,20 @@ func NewSession(ctx context.Context, deps SessionDeps) *Session {
 // engine cancels it on eviction while response processing is active, or when
 // Close runs. Otherwise Context returns the parent context passed to NewSession.
 func (s *Session) Context() context.Context {
+	if s.deps.EvictionLookup != nil {
+		s.ensureEvictionContext()
+	}
 	return s.ctx
+}
+
+// An adapter can request Context before admission and keep it through eviction.
+func (s *Session) ensureEvictionContext() {
+	if s.cancelCause == nil {
+		s.ctx, s.cancelCause = context.WithCancelCause(s.ctx)
+		if s.closed {
+			s.cancelCause(nil)
+		}
+	}
 }
 
 // CallContext returns the context enriched by OnRequestHeaders with the request
@@ -425,12 +463,6 @@ func (s *Session) MarkRequestSent() {
 	fairnessID, priority := s.extractFairnessAndPriority()
 	s.runningRequestsGauge = metrics.TrackRunningRequest(s.IncomingModelName, s.TargetModelName, s.apiSurface, fairnessID, priority)
 	s.releaseRequestBody()
-}
-
-// HasInboundToolSnapshot reports whether the request phase captured a tool-calling
-// snapshot over the inbound request body baseline.
-func (s *Session) HasInboundToolSnapshot() bool {
-	return s.hasInboundToolSnapshot
 }
 
 // ObserveForwardedResponse feeds forwarded response body bytes to the tool-calling
@@ -581,6 +613,7 @@ func (s *Session) populateRequestHeaders(in RequestHeadersInput) {
 		s.synthesizedReqPath = in.Path
 	}
 	s.TrustedCaller = in.TrustedCaller
+	s.omitRoutingTargets = in.OmitRoutingTargets
 	s.inboundReqHeaders = in.Headers
 	s.inboundReqDuplicates = in.Duplicates
 	if in.Metadata != nil {
@@ -626,7 +659,11 @@ func (s *Session) OnRequestHeaders(ctx context.Context, in RequestHeadersInput) 
 	ctx = tracing.BeginRequestAttribution(ctx, fairnessID)
 
 	spanOpts := serverSpanStartOpts
-	if s.deps.SpanKind != 0 && s.deps.SpanKind != trace.SpanKindServer {
+	switch s.deps.SpanKind {
+	case trace.SpanKindUnspecified, trace.SpanKindServer:
+	case trace.SpanKindInternal:
+		spanOpts = internalSpanStartOpts
+	default:
 		spanOpts = []trace.SpanStartOption{trace.WithSpanKind(s.deps.SpanKind)}
 	}
 	ctx, span := sessionTracer().Start(ctx, "request", spanOpts...)
@@ -635,7 +672,14 @@ func (s *Session) OnRequestHeaders(ctx context.Context, in RequestHeadersInput) 
 		if attrs := baggageAttributes(ctx, s.deps.TraceBaggageKeys); len(attrs) > 0 {
 			span.SetAttributes(attrs...)
 		}
-		span.SetAttributes(semconv.LLMDEPPAPISurface(s.apiSurface.String()))
+		// The request ID lands on the root span, not only on the scheduling
+		// children, so searching it in a trace backend reaches the trace. It is
+		// the validated ID, the one a reply and an error body quote; a client
+		// header that fails validation stays on the children alone.
+		span.SetAttributes(
+			semconv.LLMDEPPAPISurface(s.apiSurface.String()),
+			semconv.GenAIRequestID(s.RequestID()),
+		)
 		tracing.AttributeRequest(ctx, span)
 	}
 	if enrichedCtx := tracing.LoggerWithSpanContext(ctx, span); enrichedCtx != ctx {
@@ -665,6 +709,7 @@ func (s *Session) routeRequestHeaders(ctx context.Context, in RequestHeadersInpu
 	isGRPC := in.IsGRPC ||
 		grpcframe.IsContentType(s.Request.Headers[reqcommon.HeaderContentType]) ||
 		(grpcframe.HasTETrailers(s.Request.Headers[grpcframe.HeaderTE]) && grpcframe.HasPackageQualifiedMethodPath(path))
+	s.requestIsGRPC = isGRPC
 	if isGRPC && !s.deps.ParserRegistry.AllowsGRPCMethod(path) {
 		log.FromContext(ctx).V(logutil.DEFAULT).Info("rejected gRPC method outside the allowlist", "path", path)
 		return HeaderAction{}, errcommon.Error{Code: errcommon.Forbidden, Msg: "gRPC method is not allowed"}
@@ -757,7 +802,7 @@ func (s *Session) tryRespondLocally(ctx context.Context) (*LocalReply, bool, err
 			"responder", responder.TypedName(), "path", reqLine.Path)
 		return &LocalReply{
 			StatusCode: statusCode,
-			Headers:    resp.Headers,
+			Headers:    s.withCorrelationHeaders(resp.Headers),
 			Body:       resp.Body,
 		}, true, nil
 	}
@@ -807,17 +852,58 @@ func (s *Session) fallbackToRandomEndpoint(ctx context.Context) (RoutingDecision
 // OnRequestBody parses the complete request body, invokes the Director, binds
 // eviction cancellation, and returns the RoutingDecision.
 func (s *Session) OnRequestBody(ctx context.Context, body []byte, reqMetadata map[string]any) (RoutingDecision, error) {
-	return s.onRequestBody(ctx, body, body, reqMetadata)
+	return s.onRequestBody(ctx, body, body, nil, reqMetadata)
+}
+
+// ParsedSegments is a request body that ParseSegments read.
+type ParsedSegments struct {
+	result *fwkrh.ParseResult
+	size   int
+}
+
+// ParseSegments reads the body that a trusted in-process caller split with
+// reqcommon.MarshalRequestBodySegments, without joining the segments. It returns
+// nil when the caller must join them and call OnRequestBody.
+func (s *Session) ParseSegments(segments [][]byte) *ParsedSegments {
+	// The tool-calling telemetry compares the whole inbound body.
+	if len(segments) < 2 || !s.TrustedCaller || s.deps.ToolCallingTelemetryEnabled {
+		return nil
+	}
+	parser, err := s.getOrResolveParser()
+	if err != nil {
+		return nil
+	}
+	before := time.Now()
+	var result *fwkrh.ParseResult
+	var ok bool
+	switch p := parser.(type) {
+	case *openai.OpenAIParser:
+		result, ok = p.ParseSegments(segments, s.Request.Headers)
+	case *anthropic.AnthropicParser:
+		result, ok = p.ParseSegments(segments, s.Request.Headers)
+	}
+	if !ok {
+		return nil
+	}
+	metrics.RecordPluginProcessingLatency(fwkrh.RequestParsingExtensionPoint, parser.TypedName().Type, parser.TypedName().Name, time.Since(before))
+	return &ParsedSegments{result: result, size: int(reqcommon.SegmentsLen(segments))}
+}
+
+// OnParsedSegments is OnRequestBody for a body that ParseSegments read. Plugins
+// get the same typed body and payload, but no RawBody. When no plugin changes the
+// body, the decision's MutatedBody is nil and the caller forwards its segments.
+func (s *Session) OnParsedSegments(ctx context.Context, parsed *ParsedSegments, reqMetadata map[string]any) (RoutingDecision, error) {
+	return s.onRequestBody(ctx, nil, nil, parsed, reqMetadata)
 }
 
 // OnRequestBodyWithBaseline behaves like OnRequestBody while preserving baseline
 // as the unmodified comparison slice for tool-calling integrity telemetry when
 // the caller already holds a separate copy.
 func (s *Session) OnRequestBodyWithBaseline(ctx context.Context, body, baseline []byte, reqMetadata map[string]any) (RoutingDecision, error) {
-	return s.onRequestBody(ctx, body, baseline, reqMetadata)
+	return s.onRequestBody(ctx, body, baseline, nil, reqMetadata)
 }
 
-func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, reqMetadata map[string]any) (RoutingDecision, error) {
+func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, parsed *ParsedSegments, reqMetadata map[string]any) (RoutingDecision, error) {
 	ctx = s.activeContext(ctx)
 	logger := s.sessionLogger(ctx)
 
@@ -830,6 +916,9 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 	s.Request.Metadata = reqMetadata
 	s.Request.RawBody = body
 	s.RequestSize = len(inboundBody)
+	if parsed != nil {
+		s.RequestSize = parsed.size
+	}
 	s.bodyReceived = true
 
 	parser, resolveErr := s.getOrResolveParser()
@@ -846,9 +935,15 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 		// mutating it in place, so inboundBody safely aliases body without copying.
 		apiType, hasToolCallingAPI = toolCallingAPIForPath(fwkrequest.GetRequestPath(s.Request.Headers))
 	}
-	before := time.Now()
-	parseResult, parseErr := parser.ParseRequest(ctx, s.Request.RawBody, s.Request.Headers)
-	metrics.RecordPluginProcessingLatency(fwkrh.RequestParsingExtensionPoint, parser.TypedName().Type, parser.TypedName().Name, time.Since(before))
+	var parseResult *fwkrh.ParseResult
+	var parseErr error
+	if parsed != nil {
+		parseResult = parsed.result
+	} else {
+		before := time.Now()
+		parseResult, parseErr = parser.ParseRequest(ctx, s.Request.RawBody, s.Request.Headers)
+		metrics.RecordPluginProcessingLatency(fwkrh.RequestParsingExtensionPoint, parser.TypedName().Type, parser.TypedName().Name, time.Since(before))
+	}
 
 	var inboundToolSnapshot toolcalling.RequestSnapshot
 	hasInboundToolSnapshot := false
@@ -890,8 +985,9 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 	// does not fire on eviction and race with GetReason in EvictionReply or Close.
 	directorCtx := ctx
 	if hasInboundToolSnapshot {
-		s.hasInboundToolSnapshot = true
-		directorCtx = toolcalling.WithRequestSnapshot(directorCtx, inboundBody, inboundToolSnapshot)
+		// body, not inboundBody: a caller may pool the inbound buffer once this
+		// call returns, while a data producer can still read the snapshot.
+		directorCtx = toolcalling.WithRequestSnapshot(directorCtx, body, inboundToolSnapshot)
 	}
 	s.SkipResponseProcessing = parseResult.SkipResponseProcessing
 	updated, err := s.deps.Director.HandleRequest(directorCtx, &s.RequestContext, parseResult.Body)
@@ -926,6 +1022,7 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 			LocalReply: &LocalReply{
 				StatusCode: s.AnswerStatus,
 				GRPCCode:   codes.FailedPrecondition,
+				Headers:    s.withCorrelationHeaders(s.AnswerHeaders),
 			},
 		}, nil
 	}
@@ -937,6 +1034,7 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 			// custom Director registered an entry anyway, without binding cancel.
 			s.deps.EvictionLookup.Deregister(s.Request.ID)
 		} else {
+			s.ensureEvictionContext()
 			s.evictionBound = true
 			s.deps.EvictionLookup.BindCancel(s.Request.ID, s.cancelOnEviction)
 		}
@@ -971,13 +1069,17 @@ func sameSlice(a, b []byte) bool {
 }
 
 func (s *Session) buildRoutingDecision(ctx context.Context, targetPod *fwkdl.EndpointMetadata, mutatedBody []byte, skipResponse bool) RoutingDecision {
+	var targets []EndpointTarget
+	if !s.omitRoutingTargets {
+		targets = s.routingTargets(targetPod)
+	}
 	var endpointScores map[string]float64
 	if s.deps.EmitEndpointScores {
 		endpointScores = s.TargetEndpointScores
 	}
 	return RoutingDecision{
 		Kind:                   DecisionRoute,
-		Targets:                s.routingTargets(targetPod),
+		Targets:                targets,
 		EndpointScores:         endpointScores,
 		HeaderMutations:        s.buildRequestHeaderMutations(ctx, s.inboundReqHeaders, s.inboundReqDuplicates),
 		MutatedBody:            mutatedBody,
@@ -1129,7 +1231,18 @@ func unsetRoutingHeaders(reqHeaders, inbound, setHeaders map[string]string, forw
 			mixedCase = append(mixedCase, k)
 		}
 	}
-	remove := make([]string, 0, len(eppOwnedHeaderList))
+	var extraBuf [8]string
+	extras := extraBuf[:0]
+	for key := range inbound {
+		if strings.HasPrefix(key, ":") || key == "host" {
+			continue
+		}
+		if _, ok := reqHeaders[key]; !ok && !eppOwnedHeaders.Has(key) && !request.IsSystemOwnedHeader(key) && !hasSetHeader(setHeaders, mixedCase, key) {
+			extras = append(extras, key)
+		}
+	}
+	// The destination header is always set, so it never needs a slot.
+	remove := make([]string, 0, len(eppOwnedHeaderList)-1+len(extras))
 	for _, key := range eppOwnedHeaderList {
 		if hasSetHeader(setHeaders, mixedCase, key) {
 			continue
@@ -1141,17 +1254,8 @@ func unsetRoutingHeaders(reqHeaders, inbound, setHeaders map[string]string, forw
 		}
 		remove = append(remove, key)
 	}
-	addedDeleted := false
-	for key := range inbound {
-		if strings.HasPrefix(key, ":") || key == "host" {
-			continue
-		}
-		if _, ok := reqHeaders[key]; !ok && !eppOwnedHeaders.Has(key) && !request.IsSystemOwnedHeader(key) && !hasSetHeader(setHeaders, mixedCase, key) {
-			remove = append(remove, key)
-			addedDeleted = true
-		}
-	}
-	if addedDeleted {
+	if len(extras) > 0 {
+		remove = append(remove, extras...)
 		slices.Sort(remove)
 	}
 	return remove
@@ -1243,6 +1347,12 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 	mutations := s.buildResponseHeaderMutations(in.Headers, in.Duplicates, synthesizedStatus)
 	s.responseHeadersReceivedAt = respHeadersReceivedAt
 
+	if s.TargetModelName != "" && s.IncomingModelName != "" && s.TargetModelName != s.IncomingModelName {
+		s.responseRewriteState = s.evalResponseRewriteState(in.Duplicates)
+	} else {
+		s.responseRewriteState = responseRewriteUnset
+	}
+
 	action := ResponseHeaderAction{
 		Mutations: mutations,
 	}
@@ -1254,8 +1364,11 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 	default:
 		action.BodyMode = BodyModeBuffer
 	}
-	modelRewrite := s.TargetModelName != "" && s.IncomingModelName != "" && s.TargetModelName != s.IncomingModelName
-	action.LengthChanges = modelRewrite || (s.StreamUsageRequested && isEventStream)
+	action.LengthChanges = action.BodyMode != BodyModeOpaque &&
+		(s.canRewriteResponseModelName() || (s.StreamUsageRequested && isEventStream))
+
+	s.sseObserver = s.selectSSEResponseObserver(ctx, in, isEventStream, action)
+	action.FinishOnClose = s.sseObserver != nil
 
 	if in.EndOfStream && s.opaqueResponse {
 		s.responseComplete = true
@@ -1268,9 +1381,11 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 }
 
 // buildResponseHeaderMutations computes response header additions and removals
-// relative to the given inbound response header snapshot.
+// relative to the given inbound response header snapshot, which holds the last
+// value of a name that arrived more than once. A name that no plugin changed
+// gets no mutation, so all of its values reach the client.
 func (s *Session) buildResponseHeaderMutations(inbound map[string]string, duplicates sets.Set[string], synthesizedStatus string) HeaderMutations {
-	set := make(map[string]string, 2)
+	set := make(map[string]string, 4)
 	set["x-went-into-resp-headers"] = "true"
 	if s.FlowControlAdmitted {
 		set[metadata.FlowQueueDurationHeaderKey] = strconv.FormatInt(s.FlowControlQueueDuration.Milliseconds(), 10)
@@ -1280,7 +1395,7 @@ func (s *Session) buildResponseHeaderMutations(inbound map[string]string, duplic
 		respHeaders = s.Response.Headers
 	}
 	for key, value := range respHeaders {
-		if origVal, ok := inbound[key]; ok && origVal == value && !duplicates.Has(key) {
+		if origVal, ok := inbound[key]; ok && origVal == value {
 			continue
 		}
 		if key == reqcommon.PseudoHeaderStatus && synthesizedStatus != "" && value == synthesizedStatus && !duplicates.Has(key) {
@@ -1290,6 +1405,11 @@ func (s *Session) buildResponseHeaderMutations(inbound map[string]string, duplic
 			continue
 		}
 		set[key] = value
+	}
+	// After the upstream headers, so a request ID the model server set in its own
+	// response is replaced by the one the EPP returns.
+	if requestID, traceparent := s.CorrelationHeaders(); requestID != "" || traceparent != "" {
+		setCorrelationHeaders(set, requestID, traceparent)
 	}
 	var remove []string
 	if _, ok := respHeaders[routing.FailedStageHeader]; ok {
@@ -1308,17 +1428,8 @@ func (s *Session) OnResponseBodyChunk(ctx context.Context, chunk []byte, endOfSt
 
 	switch {
 	case s.ModelServerStreaming:
-		upstreamChunk := chunk
 		respBodyStart := time.Now()
-		if endOfStream {
-			s.responseComplete = true
-			s.ResponseCompleteTimestamp = respBodyStart
-		}
-		s.observeToolCallingResponse(upstreamChunk, endOfStream, false)
-		s.handleResponseBodyAt(ctx, chunk, endOfStream, respBodyStart)
-		out := s.dropRequestedUsageFrame(upstreamChunk, endOfStream)
-		out = s.rewriteStreamedModelName(out, endOfStream)
-		s.responseProcessingDuration += time.Since(respBodyStart)
+		out := s.handleStreamingChunkAt(ctx, chunk, endOfStream, respBodyStart, respBodyStart)
 		return out, s.Response.DynamicMetadata
 	case s.opaqueResponse:
 		respBodyStart := time.Now()
@@ -1360,12 +1471,51 @@ func (s *Session) OnResponseBodyChunk(ctx context.Context, chunk []byte, endOfSt
 	}
 }
 
+// OnResponseBodyCompleteAt finalizes a streaming response using a caller-captured
+// EOF timestamp. Used when FinishOnClose defers end-of-stream completion until
+// the caller has processed the final chunk and closed the response body.
+func (s *Session) OnResponseBodyCompleteAt(ctx context.Context, completedAt time.Time) ([]byte, *structpb.Struct) {
+	if s.responseComplete {
+		return nil, nil
+	}
+	if !s.ModelServerStreaming {
+		return s.OnResponseBodyChunk(ctx, nil, true)
+	}
+	ctx = s.activeContext(ctx)
+	start := time.Now()
+	if completedAt.IsZero() {
+		completedAt = start
+	}
+	out := s.handleStreamingChunkAt(ctx, nil, true, completedAt, start)
+	return out, s.Response.DynamicMetadata
+}
+
+// handleStreamingChunkAt processes one chunk of a streaming response received
+// at at, and returns the bytes to forward. An end-of-stream chunk completes the
+// response at at. start is when the session began processing the chunk.
+func (s *Session) handleStreamingChunkAt(ctx context.Context, chunk []byte, endOfStream bool, at, start time.Time) []byte {
+	if endOfStream {
+		s.responseComplete = true
+		s.ResponseCompleteTimestamp = at
+	}
+	s.observeToolCallingResponse(chunk, endOfStream, false)
+	s.handleResponseBodyAt(ctx, chunk, endOfStream, at)
+	out := s.dropRequestedUsageFrame(chunk, endOfStream)
+	out = s.rewriteStreamedModelName(out, endOfStream)
+	s.responseProcessingDuration += time.Since(start)
+	return out
+}
+
 // OnResponseTrailers records upstream response trailers without ending the response.
 func (s *Session) OnResponseTrailers(_ context.Context, trailers map[string]string) {
 	if grpcStatus := trailers[grpcframe.HeaderStatus]; grpcStatus != "" {
 		s.ResponseGRPCStatus = grpcStatus
 		if grpcStatus != grpcframe.StatusOK {
+			wasEmpty := s.responseStatusCode == ""
 			s.setGRPCStatusError(grpcStatus)
+			if wasEmpty {
+				s.responseStatusFromTrailer = s.responseStatusCode != ""
+			}
 		}
 	}
 }
@@ -1374,6 +1524,14 @@ func (s *Session) OnResponseTrailers(_ context.Context, trailers map[string]stri
 // metrics on end-of-stream, and invokes Director.HandleResponseBody.
 func (s *Session) handleResponseBody(ctx context.Context, responseBytes []byte, endOfStream bool) {
 	s.handleResponseBodyAt(ctx, responseBytes, endOfStream, time.Now())
+}
+
+// isPrefillProgress reports whether chunk holds only prefill progress frames, which vLLM sends
+// before the first output. A frame split across two chunks counts as content.
+func (s *Session) isPrefillProgress(contentType string, chunk []byte) bool {
+	return s.FirstTokenTimestamp.IsZero() &&
+		s.apiSurface == reqcommon.APITypeVLLMGenerate.Surface() &&
+		grpcframe.IsContentType(contentType) && vllmwire.OnlyPrefillProgress(chunk)
 }
 
 func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte, endOfStream bool, now time.Time) {
@@ -1388,11 +1546,16 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 	}
 
 	s.ResponseSize += len(responseBytes)
-	if s.FirstTokenTimestamp.IsZero() && len(responseBytes) > 0 {
+	contentType := s.Response.Headers[reqcommon.HeaderContentType]
+	// beforeContent reports a chunk that a stream opens with while prefill runs, such as the keepalives of the P/D
+	// sidecar. It carries no response content, so it is not the first response byte.
+	beforeContent := reqcommon.IsEventStream(contentType) && s.sseOpening.OnlyComments(responseBytes) ||
+		s.isPrefillProgress(contentType, responseBytes)
+	if !beforeContent && s.FirstTokenTimestamp.IsZero() && len(responseBytes) > 0 {
 		s.FirstTokenTimestamp = now
 	}
 
-	if s.ModelServerStreaming && len(responseBytes) > 0 {
+	if !beforeContent && s.ModelServerStreaming && len(responseBytes) > 0 {
 		if !s.lastChunkReceivedTimestamp.IsZero() {
 			itl := now.Sub(s.lastChunkReceivedTimestamp).Seconds()
 			if itl >= 0 && s.itlObserver == nil {
@@ -1404,67 +1567,83 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 		s.lastChunkReceivedTimestamp = now
 	}
 
-	parser, err := s.getOrResolveParser()
-	var parsedResp *fwkrh.ParsedResponse
-	parseBytes := responseBytes
-	contentType := s.Response.Headers[reqcommon.HeaderContentType]
-	if reqcommon.IsEventStream(contentType) {
-		parseBytes = completeSSELines(ctx, s, responseBytes, endOfStream)
-		if len(parseBytes) > 0 && !endOfStream {
-			s.AdvanceBatchPrefill(parseBytes)
-		}
-		if s.responseStatusCode == "" {
-			status := reqcommon.SSEChunkErrorStatus(parseBytes)
-			if status == 0 && s.apiSurface == reqcommon.APITypeSGLangGenerate.Surface() {
-				status = reqcommon.SGLangGenerateAbortStatus(parseBytes)
+	if s.sseObserver != nil {
+		s.syncSSEResponseObserver(endOfStream)
+	} else {
+		parser, err := s.getOrResolveParser()
+		var parsedResp *fwkrh.ParsedResponse
+		parseBytes := responseBytes
+		if reqcommon.IsEventStream(contentType) {
+			parseBytes = completeSSELines(ctx, s, responseBytes, endOfStream)
+			if len(parseBytes) > 0 && !endOfStream {
+				s.AdvanceBatchPrefill(parseBytes)
 			}
-			if status != 0 {
-				s.ResponseStreamErrorStatus = status
-				s.responseStatusCode = errcommon.ModelServerStatusCode(strconv.Itoa(status))
+			if s.responseStatusCode == "" {
+				status := reqcommon.SSEChunkErrorStatus(parseBytes)
+				if status == 0 && s.apiSurface == reqcommon.APITypeSGLangGenerate.Surface() {
+					status = reqcommon.SGLangGenerateAbortStatus(parseBytes)
+				}
+				if status != 0 {
+					s.ResponseStreamErrorStatus = status
+					s.responseStatusCode = errcommon.ModelServerStatusCode(strconv.Itoa(status))
+				}
+			}
+		} else if grpcframe.IsContentType(contentType) {
+			parseBytes = completeGRPCFrames(ctx, s, responseBytes, endOfStream)
+			// SGLang's gRPC stream reports a failure after its headers in a
+			// GenerateStreamItem error item, and its grpc-status can stay OK.
+			// vLLM's gRPC messages reuse the item's field numbers, so only SGLang
+			// streams are scanned. A buffered body is parsed after the trailers, so
+			// the item's status replaces the one a grpc-status trailer set.
+			if s.apiSurface == reqcommon.APITypeSGLangGenerate.Surface() && len(parseBytes) > 0 &&
+				(s.responseStatusCode == "" || (s.responseStatusFromTrailer && !s.evicted)) {
+				if status := sglangwire.StreamErrorStatus(parseBytes); status != 0 {
+					s.ResponseStreamErrorStatus = status
+					s.responseStatusCode = errcommon.ModelServerStatusCode(strconv.Itoa(status))
+					s.responseStatusFromTrailer = false
+				}
 			}
 		}
-	} else if grpcframe.IsContentType(contentType) {
-		parseBytes = completeGRPCFrames(ctx, s, responseBytes, endOfStream)
-	}
 
-	if err != nil {
-		logger.Error(err, "parsing response: failed to resolve parser")
-	} else if len(parseBytes) > 0 || endOfStream {
-		before := time.Now()
-		parsedResp, err = parser.ParseResponse(ctx, parseBytes, s.Response.Headers, endOfStream)
-		elapsed := time.Since(before).Seconds()
-		if s.responseParserLatencyObserver == nil {
-			name := parser.TypedName()
-			s.responseParserLatencyObserver = metrics.PluginProcessingLatencyObserver(fwkrh.ResponseParsingExtensionPoint, name.Type, name.Name)
-		}
-		s.responseParserLatencyObserver.Observe(elapsed)
 		if err != nil {
-			logger.Error(err, "parsing response")
+			logger.Error(err, "parsing response: failed to resolve parser")
+		} else if len(parseBytes) > 0 || endOfStream {
+			before := time.Now()
+			parsedResp, err = parser.ParseResponse(ctx, parseBytes, s.Response.Headers, endOfStream)
+			elapsed := time.Since(before).Seconds()
+			if s.responseParserLatencyObserver == nil {
+				name := parser.TypedName()
+				s.responseParserLatencyObserver = metrics.PluginProcessingLatencyObserver(fwkrh.ResponseParsingExtensionPoint, name.Type, name.Name)
+			}
+			s.responseParserLatencyObserver.Observe(elapsed)
+			if err != nil {
+				logger.Error(err, "parsing response")
+			}
 		}
-	}
-	if parsedResp != nil {
-		s.StreamedEvents += parsedResp.StreamedEvents
-	}
-	if parsedResp != nil && parsedResp.Usage != nil {
-		mergeUsage(&s.Usage, *parsedResp.Usage)
-		if parsedResp.DisjointInputTokens != nil {
-			mergeDisjointInput(&s.Usage, &s.disjointInput, *parsedResp.DisjointInputTokens)
+		if parsedResp != nil {
+			s.StreamedEvents += parsedResp.StreamedEvents
 		}
-	}
-	// Merge salvaged usage after the parser so a dropped line after a parsed line wins.
-	if s.salvagedUsage != nil {
-		mergeUsage(&s.Usage, *s.salvagedUsage)
-		s.salvagedUsage = nil
-	}
-	var samples map[int]int
-	if parsedResp != nil {
-		samples = parsedResp.SampleCompletionTokens
-	}
-	if len(samples) > 0 || s.sampleCompletionTokens != nil {
-		mergeSampleCompletionTokens(&s.Usage, &s.sampleCompletionTokens, samples, s.salvagedCompletionTokens)
-	}
-	if endOfStream && parsedResp != nil && s.responseStatusCode == "" {
-		s.Completion = parsedResp.Completion
+		if parsedResp != nil && parsedResp.Usage != nil {
+			mergeUsage(&s.Usage, *parsedResp.Usage)
+			if parsedResp.DisjointInputTokens != nil {
+				mergeDisjointInput(&s.Usage, &s.disjointInput, *parsedResp.DisjointInputTokens)
+			}
+		}
+		// Merge salvaged usage after the parser so a dropped line after a parsed line wins.
+		if s.salvagedUsage != nil {
+			mergeUsage(&s.Usage, *s.salvagedUsage)
+			s.salvagedUsage = nil
+		}
+		var samples map[int]int
+		if parsedResp != nil {
+			samples = parsedResp.SampleCompletionTokens
+		}
+		if len(samples) > 0 || s.sampleCompletionTokens != nil {
+			mergeSampleCompletionTokens(&s.Usage, &s.sampleCompletionTokens, samples, s.salvagedCompletionTokens)
+		}
+		if endOfStream && parsedResp != nil && s.responseStatusCode == "" {
+			s.Completion = parsedResp.Completion
+		}
 	}
 	if endOfStream {
 		fairnessID, priority := s.extractFairnessAndPriority()
@@ -1480,7 +1659,9 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 		metrics.RecordRequestTPOT(ctx, s.IncomingModelName, s.TargetModelName, s.apiSurface, fairnessID, priority, s.ModelServerStreaming, s.RequestReceivedTimestamp, s.FirstTokenTimestamp, s.ResponseCompleteTimestamp, s.Usage.CompletionTokens)
 		recordUsageOnSpan(trace.SpanFromContext(ctx), s, ttftRecorded)
 	}
-	if !endOfStream && len(responseBytes) == 0 {
+	// Plugins treat their first body call as the first response byte, so a chunk
+	// before the content reaches them only when it ends the stream.
+	if !endOfStream && (len(responseBytes) == 0 || beforeContent) {
 		return
 	}
 	s.apply(s.deps.Director.HandleResponseBody(ctx, &s.RequestContext, endOfStream))
@@ -1561,7 +1742,7 @@ func (s *Session) formatEvictionReply() *LocalReply {
 		return &LocalReply{
 			StatusCode: http.StatusTooManyRequests,
 			GRPCCode:   codes.ResourceExhausted,
-			Headers:    headers,
+			Headers:    s.withCorrelationHeaders(headers),
 			Body:       []byte(evicted.Msg),
 		}
 	}
@@ -1573,7 +1754,7 @@ func (s *Session) formatEvictionReply() *LocalReply {
 	return &LocalReply{
 		StatusCode: formatted.StatusCode,
 		GRPCCode:   formatted.GRPCCode,
-		Headers:    headers,
+		Headers:    s.withCorrelationHeaders(headers),
 		Body:       formatted.Body,
 	}
 }
@@ -1612,6 +1793,10 @@ func (s *Session) Close(ctx context.Context) {
 	}
 	if metricCtx == nil {
 		metricCtx = context.Background()
+	}
+
+	if s.sseObserver != nil && !s.responseComplete {
+		s.syncSSEResponseObserver(true)
 	}
 
 	fairnessID, priority := s.extractFairnessAndPriority()

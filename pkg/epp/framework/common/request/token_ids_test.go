@@ -17,109 +17,19 @@ limitations under the License.
 package request
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 )
-
-func TestParseCanonicalTokenIDArrays(t *testing.T) {
-	tests := []struct {
-		name      string
-		input     string
-		canonical bool
-		want      [][]uint32
-	}{
-		{
-			name:      "flat integers",
-			input:     `[1,2,3]`,
-			canonical: true,
-			want:      [][]uint32{{1, 2, 3}},
-		},
-		{
-			name:      "zero",
-			input:     `[0]`,
-			canonical: true,
-			want:      [][]uint32{{0}},
-		},
-		{
-			name:      "max uint32",
-			input:     `[4294967295]`,
-			canonical: true,
-			want:      [][]uint32{{4294967295}},
-		},
-		{
-			name:      "whitespace",
-			input:     "[ 1,\n\t2 ]",
-			canonical: true,
-			want:      [][]uint32{{1, 2}},
-		},
-		{
-			name:      "nested integers",
-			input:     `[[1,2],[3]]`,
-			canonical: true,
-			want:      [][]uint32{{1, 2}, {3}},
-		},
-		{
-			name:  "empty array falls through",
-			input: `[]`,
-		},
-		{
-			name:  "whole decimal falls through",
-			input: `[1.0]`,
-		},
-		{
-			name:  "exponent falls through",
-			input: `[1e0]`,
-		},
-		{
-			name:  "negative falls through",
-			input: `[-1]`,
-		},
-		{
-			name:  "above MaxUint32 falls through",
-			input: `[4294967296]`,
-		},
-		{
-			name:  "leading zeros fall through",
-			input: `[01]`,
-		},
-		{
-			name:  "trailing junk falls through",
-			input: `[1,2]true`,
-		},
-		{
-			name:  "numeric strings stay strings",
-			input: `["1","2"]`,
-		},
-		{
-			name:  "empty nested array falls through",
-			input: `[[]]`,
-		},
-		{
-			name:  "triple nesting falls through",
-			input: `[[[1]]]`,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			data := []byte(tt.input)
-			got, ok := parseCanonicalTokenIDArrays(data)
-			assert.Equal(t, tt.canonical, ok)
-			if ok {
-				require.True(t, json.Valid(data), "fast path must only accept valid JSON")
-				assert.Equal(t, tt.want, got)
-			} else {
-				assert.Nil(t, got)
-			}
-		})
-	}
-}
 
 func TestParseCanonicalTokenIDArraysMatchesLegacyPath(t *testing.T) {
 	flat := make([]uint32, 1024)
@@ -144,7 +54,8 @@ func TestParseCanonicalTokenIDArraysMatchesLegacyPath(t *testing.T) {
 			data, err := json.Marshal(input)
 			require.NoError(t, err)
 
-			got, ok := parseCanonicalTokenIDArrays(data)
+			got, ok, err := reqcommon.ParseTokenIDArrays(data)
+			require.NoError(t, err)
 			require.True(t, ok)
 
 			var raw any
@@ -156,28 +67,57 @@ func TestParseCanonicalTokenIDArraysMatchesLegacyPath(t *testing.T) {
 	}
 }
 
-func TestParseCanonicalTokenIDArraysUsesContiguousBackingStorage(t *testing.T) {
-	got, ok := parseCanonicalTokenIDArrays([]byte(`[[1,2],[3,4,5],[6]]`))
-	require.True(t, ok)
-	require.Len(t, got, 3)
-
-	const totalTokens = 6
-	base := reflect.ValueOf(&got[0][0]).Pointer()
-	elementSize := reflect.TypeOf(uint32(0)).Size()
-	offset := 0
-	for _, row := range got {
-		require.NotEmpty(t, row)
-		assert.Equal(t, len(row), cap(row))
-		if gotAddress := reflect.ValueOf(&row[0]).Pointer(); gotAddress != base+uintptr(offset)*elementSize {
-			t.Fatalf("row at offset %d does not share the contiguous backing storage", offset)
-		}
-		offset += len(row)
+// TestParseCanonicalTokenIDArraysMatchesAnyFallback asserts the scanner
+// accepts exactly the token-ID payloads the []any path accepts, reads the same
+// values, and reports for an invalid element the same error the []any path
+// reports, so a payload the scanner refuses never needs the []any decode.
+func TestParseCanonicalTokenIDArraysMatchesAnyFallback(t *testing.T) {
+	tests := []string{
+		`[1,2,3]`, `[ 1 , 2 ]`, `[1]`, `[0]`,
+		`[1.0]`, `[12345.000]`, `[1,2.0,3]`, `[1e0]`, `[1.2345e4]`, `[1.0e0]`,
+		`[0.0]`, `[-0.0]`, `[4294967295.0]`, `[4294967296.0]`, `[1e400]`,
+		`[1.5]`, `[1.]`, `[.0]`, `[00.0]`, `[-1]`, `[-1.0]`,
+		`[null]`, `["1"]`, `[1,"2"]`, `[true]`, `[{}]`,
+		`[]`, `[[]]`, `[[1],[2.0]]`, `[[1],[]]`, `[[[1]]]`, `[[1],2]`,
+		`[1,2]x`, `[1 2]`, `[1,2,]`, `[1,,2]`, `[1,2]/*x*/`, "[1,2]\x00",
+		`1`, `"x"`, `null`, `{}`, `[1] [2]`,
 	}
-	assert.Equal(t, totalTokens, offset)
 
-	got[0] = append(got[0], 99)
-	assert.Equal(t, []uint32{1, 2, 99}, got[0])
-	assert.Equal(t, []uint32{3, 4, 5}, got[1])
+	for _, input := range tests {
+		t.Run(input, func(t *testing.T) {
+			// The reference is the decoding Prompt.UnmarshalJSON falls back to:
+			// the array through []any, then parseArrayInput.
+			var ref [][]uint32
+			var refErr error
+			var raw any
+			if err := json.Unmarshal([]byte(input), &raw); err == nil {
+				if arr, isArr := raw.([]any); isArr {
+					if res, err := parseArrayInput(arr, "prompt"); err == nil {
+						ref = res.TokenIDs
+					} else {
+						refErr = err
+					}
+				}
+			}
+
+			got, ok, err := reqcommon.ParseTokenIDArrays([]byte(input))
+			if ok {
+				require.NotNil(t, ref, "fast path accepted what the []any path does not")
+				require.NoError(t, err)
+				assert.Equal(t, ref, got)
+				return
+			}
+			require.Nil(t, got)
+			if err != nil {
+				require.Error(t, refErr, "validation error must match an error the []any path reports")
+				assert.EqualError(t, err, strings.TrimPrefix(refErr.Error(), "prompt: "))
+				return
+			}
+			// The fallback owns the payload: the []any path errors, or reads
+			// a shape that is not token IDs.
+			require.True(t, refErr != nil || ref == nil, "fast path refused what the []any path reads as token IDs")
+		})
+	}
 }
 
 // referencePromptUnmarshal is Prompt.UnmarshalJSON without the canonical token-ID
@@ -206,24 +146,30 @@ func referencePromptUnmarshal(data []byte) (Prompt, error) {
 
 // FuzzParseCanonicalTokenIDArrays cross-checks the hand-written parser against
 // encoding/json for arbitrary bytes. It guards two properties:
-//   - safety: the parser never panics and never reports success for input that
-//     encoding/json rejects (accepting invalid JSON would be an injection vector);
-//   - correctness: the fast path never changes what Prompt.UnmarshalJSON produces
-//     versus decoding through encoding/json alone.
+//   - safety: the fast path never panics and never reports success for input
+//     that encoding/json rejects (accepting invalid JSON would be an injection
+//     vector), and never reports a validation error for input the reference
+//     accepts;
+//   - correctness: the fast path never changes what Prompt.UnmarshalJSON
+//     produces versus decoding through encoding/json alone.
 func FuzzParseCanonicalTokenIDArrays(f *testing.F) {
 	seeds := []string{
 		`[1,2,3]`, `[[1,2],[3]]`, `[0]`, `[4294967295]`, `[4294967296]`,
 		`[1.0]`, `[1e0]`, `[1e10]`, `[-1]`, `[01]`, `[1,2,]`, `[1,,2]`,
+		`[1.0e0]`, `[1.0e-1]`, `[00.0]`, `[.0]`, `[-0.0]`,
+		`[4294967295.0]`, `[4294967296.0]`, `[1.`, `[1.0`,
 		`["a","b"]`, `"hello"`, `"123"`, `123`, `true`, `null`, `{}`, `[]`,
 		`[[]]`, `[[1],,[2]]`, `[1,2]/*x*/`, `foo([1,2])`, "[1,2]\x00",
 		`[1,2] [3]`, "[ 1,\n\t2 ]", `[[1,2],"x"]`, `[[[1]]]`, `[{}]`,
+		`[10000000000e-9]`, `[1.0e5]`, `[1e19]`, `[1e400]`, `[0e0]`,
+		`[1,"a, b"]`, `[1,NaN]`, `[1,null]`, `[1.5,NaN]`, `[1.5-2]`,
 	}
 	for _, s := range seeds {
 		f.Add([]byte(s))
 	}
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		got, ok := parseCanonicalTokenIDArrays(data)
+		got, ok, err := reqcommon.ParseTokenIDArrays(data)
 
 		if ok {
 			if !json.Valid(data) {
@@ -255,12 +201,33 @@ func FuzzParseCanonicalTokenIDArrays(f *testing.F) {
 		if gotErr == nil && !reflect.DeepEqual(refP, p) {
 			t.Fatalf("UnmarshalJSON diverges from reference for %q: fast=%#v ref=%#v", data, p, refP)
 		}
+		// A direct validation error is one the []any path reports too: the
+		// fallback rejects the same element, whatever else the payload holds.
+		if err != nil && refErr == nil {
+			t.Fatalf("scanner rejected %q with %v but the reference accepts it", data, err)
+		}
+		// Inside a body, the array ends where the scan says, and what it read is
+		// what the parser reads from the array alone.
+		// The body is a copy: append could write behind data, which the fuzz
+		// minimizer passes with spare capacity.
+		body := slices.Concat(bytes.TrimLeft(data, " \t\r\n"), []byte(`,"other":[1]}`))
+		scanned, end, scanOK := reqcommon.ScanTokenIDList(body, 0)
+		if scanOK {
+			if want, ok, _ := reqcommon.ParseTokenIDList(body[:end]); !ok || !json.Valid(body[:end]) || !reflect.DeepEqual(want, scanned) {
+				t.Fatalf("ScanTokenIDList read %v from %q, ParseTokenIDList %v, %v", scanned, body[:end], want, ok)
+			}
+		} else if want, ok, _ := reqcommon.ParseTokenIDList(data); ok {
+			t.Fatalf("ScanTokenIDList refused %q, ParseTokenIDList reads %v", data, want)
+		}
 	})
 }
 
 var benchmarkPrompt Prompt
 
-func benchmarkTokenArray(count int, nonCanonicalLast bool) string {
+// benchmarkTokenArray builds a flat token-ID array. A non-empty lastLiteral
+// replaces the final token, so a benchmark can measure one element written in a
+// non-canonical form while the rest of the array stays canonical.
+func benchmarkTokenArray(count int, lastLiteral string) string {
 	var body strings.Builder
 	body.Grow(count*6 + 2)
 	body.WriteByte('[')
@@ -268,8 +235,8 @@ func benchmarkTokenArray(count int, nonCanonicalLast bool) string {
 		if i > 0 {
 			body.WriteByte(',')
 		}
-		if nonCanonicalLast && i == count-1 {
-			body.WriteString("12345.0")
+		if lastLiteral != "" && i == count-1 {
+			body.WriteString(lastLiteral)
 		} else {
 			body.WriteString("12345")
 		}
@@ -278,7 +245,7 @@ func benchmarkTokenArray(count int, nonCanonicalLast bool) string {
 	return body.String()
 }
 
-func benchmarkNestedTokenArray(rows, columns int) string {
+func benchmarkNestedTokenArray(rows, columns int, lastLiteral string) string {
 	var body strings.Builder
 	body.Grow(rows*columns*6 + rows*2 + 2)
 	body.WriteByte('[')
@@ -291,7 +258,11 @@ func benchmarkNestedTokenArray(rows, columns int) string {
 			if column > 0 {
 				body.WriteByte(',')
 			}
-			body.WriteString("12345")
+			if lastLiteral != "" && row == rows-1 && column == columns-1 {
+				body.WriteString(lastLiteral)
+			} else {
+				body.WriteString("12345")
+			}
 		}
 		body.WriteByte(']')
 	}
@@ -321,16 +292,38 @@ func BenchmarkPromptUnmarshalJSONTokenIDs(b *testing.B) {
 			256 * 1024: "256K",
 			1_000_000:  "1M",
 		}[count]
-		tokens := benchmarkTokenArray(count, false)
+		tokens := benchmarkTokenArray(count, "")
 		b.Run("Flat/"+name, func(b *testing.B) {
 			benchmarkPromptUnmarshalJSON(b, tokens)
 		})
 	}
 
 	b.Run("Nested/1M", func(b *testing.B) {
-		benchmarkPromptUnmarshalJSON(b, benchmarkNestedTokenArray(1000, 1000))
+		benchmarkPromptUnmarshalJSON(b, benchmarkNestedTokenArray(1000, 1000, ""))
 	})
-	b.Run("Fallback/1M", func(b *testing.B) {
-		benchmarkPromptUnmarshalJSON(b, benchmarkTokenArray(1_000_000, true))
+	// A float-serialized token used to push the whole array through the []any
+	// decode; the canonical scanner now reads it.
+	b.Run("WholeDecimal/1M", func(b *testing.B) {
+		benchmarkPromptUnmarshalJSON(b, benchmarkTokenArray(1_000_000, "12345.0"))
+	})
+	// Exponent form is not canonical; the scanner reads the literal inline
+	// with one json.Valid and one ParseFloat, so it costs the canonical read
+	// plus one number parse.
+	b.Run("Exponent/1M", func(b *testing.B) {
+		benchmarkPromptUnmarshalJSON(b, benchmarkTokenArray(1_000_000, "1.2345e4"))
+	})
+	// The same element in a nested prompt.
+	b.Run("NestedExp/1M", func(b *testing.B) {
+		benchmarkPromptUnmarshalJSON(b, benchmarkNestedTokenArray(1000, 1000, "1.2345e4"))
+	})
+	// A text prompt is the common shape: the opening-byte check refuses it
+	// before anything is scanned or allocated, so it costs what the []any
+	// decode alone costs.
+	b.Run("Text/1M", func(b *testing.B) {
+		benchmarkPromptUnmarshalJSON(b, `"`+strings.Repeat("a", 1<<20)+`"`)
+	})
+	b.Run("TextArray/1M", func(b *testing.B) {
+		half := strings.Repeat("a", 1<<19)
+		benchmarkPromptUnmarshalJSON(b, `["`+half+`","`+half+`"]`)
 	})
 }

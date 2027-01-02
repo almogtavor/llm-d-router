@@ -57,6 +57,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
@@ -962,7 +963,7 @@ func TestSessionBuildRequestHeaderMutations_RemovesClientControlHeaders(t *testi
 func TestSessionBuildRequestHeaderMutations_RemovesDeletedClientHeaders(t *testing.T) {
 	t.Parallel()
 
-	baseRemoved := (&Session{}).buildRequestHeaderMutations(t.Context(), nil, nil).Remove
+	baseRemoved := (&Session{deps: &SessionDeps{}}).buildRequestHeaderMutations(t.Context(), nil, nil).Remove
 
 	tests := []struct {
 		name        string
@@ -1074,6 +1075,7 @@ func TestSessionFallbackToRandomEndpoint(t *testing.T) {
 				assert.Equal(t, tc.wantTargetEndpoint, action.Decision.HeaderMutations.Set[metadata.DestinationEndpointKey])
 				require.Len(t, action.Decision.Targets, 1)
 				assert.Equal(t, tc.wantTargetEndpoint, action.Decision.Targets[0].HostPort)
+				assert.Same(t, tc.endpoint, action.Decision.Targets[0].Metadata)
 			})
 		}
 	})
@@ -1150,6 +1152,38 @@ func TestSessionFallbackToRandomEndpoint(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestSessionOnRequestHeaders_OmitRoutingTargets(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		webSocket bool
+	}{
+		{name: "bodyless"},
+		{name: "websocket", webSocket: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			sess := NewSession(ctx, SessionDeps{Director: &mockRequestDirector{}})
+			defer sess.Close(ctx)
+
+			action, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+				Method:             http.MethodGet,
+				IsWebSocket:        tc.webSocket,
+				OmitRoutingTargets: true,
+			})
+			require.NoError(t, err)
+			require.False(t, action.NeedBody)
+			require.NotNil(t, action.Decision)
+			assert.Nil(t, action.Decision.Targets)
+			assert.Equal(t, "1.2.3.4:80", action.Decision.HeaderMutations.Set[metadata.DestinationEndpointKey])
+			assert.Equal(t, tc.webSocket, action.Decision.SkipResponseProcessing)
+		})
+	}
 }
 
 func TestSessionOnRequestHeaders_Allowlists(t *testing.T) {
@@ -1898,7 +1932,6 @@ func TestSessionOnRequestBody_LifecycleAndErrors(t *testing.T) {
 		invalidTools := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":"bad"}`)
 		_, err = sess.OnRequestBodyWithBaseline(sess.CallContext(), invalidTools, invalidTools, nil)
 		assert.Equal(t, errcommon.BadRequest, errcommon.CanonicalCode(err))
-		assert.False(t, sess.HasInboundToolSnapshot())
 	})
 
 	t.Run("director_error_records_span_and_error", func(t *testing.T) {
@@ -1921,16 +1954,17 @@ func TestSessionOnRequestBody_LifecycleAndErrors(t *testing.T) {
 		body := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[]}`)
 		_, err = sess.OnRequestBodyWithBaseline(sess.CallContext(), body, body, nil)
 		assert.Equal(t, errcommon.ServiceUnavailable, errcommon.CanonicalCode(err))
-		assert.True(t, sess.HasInboundToolSnapshot())
 	})
 
 	t.Run("has_answer_local_reply_and_mark_answered", func(t *testing.T) {
 		t.Parallel()
 		var gotCause fwkrh.TerminationCause
+		answerHeaders := map[string]string{"x-llm-d-disagg-revision": "rev-b"}
 		director := &hookDirector{
 			onRequest: func(_ context.Context, reqCtx *requestcontrol.RequestContext) {
 				reqCtx.AnswerStatus = http.StatusPreconditionFailed
 				reqCtx.AnswerReason = "cache_miss"
+				reqCtx.AnswerHeaders = answerHeaders
 			},
 			onResponseBody: func(_ context.Context, reqCtx *requestcontrol.RequestContext, _ bool) {
 				gotCause = reqCtx.TerminationCause
@@ -1938,13 +1972,14 @@ func TestSessionOnRequestBody_LifecycleAndErrors(t *testing.T) {
 		}
 		ctx := t.Context()
 		sess := NewSession(ctx, SessionDeps{
-			Director:       director,
-			ParserRegistry: newTestParserRegistry(),
+			Director:                director,
+			ParserRegistry:          newTestParserRegistry(),
+			RequestIDResponseHeader: true,
 		})
 		_, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
 			Method:  http.MethodPost,
 			Path:    reqcommon.PathCompletions,
-			Headers: map[string]string{":method": http.MethodPost, ":path": reqcommon.PathCompletions},
+			Headers: map[string]string{":method": http.MethodPost, ":path": reqcommon.PathCompletions, reqcommon.RequestIDHeaderKey: "req-answer-1"},
 			HasBody: true,
 		})
 		require.NoError(t, err)
@@ -1955,6 +1990,9 @@ func TestSessionOnRequestBody_LifecycleAndErrors(t *testing.T) {
 		require.NotNil(t, decision.LocalReply)
 		assert.Equal(t, http.StatusPreconditionFailed, decision.LocalReply.StatusCode)
 		assert.Equal(t, codes.FailedPrecondition, decision.LocalReply.GRPCCode)
+		assert.Equal(t, "rev-b", decision.LocalReply.Headers["x-llm-d-disagg-revision"])
+		assert.Equal(t, "req-answer-1", decision.LocalReply.Headers[reqcommon.RequestIDHeaderKey])
+		assert.NotContains(t, answerHeaders, reqcommon.RequestIDHeaderKey, "AnswerHeaders map must not be mutated")
 
 		sess.MarkAnswered()
 		sess.Close(ctx)
@@ -1993,7 +2031,6 @@ func TestSessionOnRequestBody_LifecycleAndErrors(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, `{"model":"rewritten","prompt":"hi"}`, string(decision.MutatedBody))
 		assert.True(t, sess.ModelServerStreaming)
-		assert.True(t, sess.HasInboundToolSnapshot())
 
 		sess.MarkRequestSent()
 		assert.Nil(t, sess.Request.RawBody)
@@ -2244,4 +2281,120 @@ func BenchmarkSessionBuildRequestHeaderMutations(b *testing.B) {
 			}
 		})
 	}
+}
+
+func BenchmarkSessionBuildRequestDynamicMetadata(b *testing.B) {
+	ctx := log.IntoContext(context.Background(), logr.Discard())
+	for _, bm := range []struct {
+		name   string
+		scores int
+		// responseFields is the number of dynamic metadata fields a
+		// request-phase plugin set, which are merged into the result.
+		responseFields int
+	}{
+		{name: "0scores"},
+		{name: "4scores", scores: 4},
+		{name: "16scores", scores: 16},
+		{name: "0scores_4responseFields", responseFields: 4},
+	} {
+		b.Run(bm.name, func(b *testing.B) {
+			sess := NewSession(ctx, SessionDeps{Director: &noopDirector{}, EmitEndpointScores: true})
+			defer sess.Close(ctx)
+			sess.TargetEndpoint = "10.0.0.1:8000"
+			if bm.scores > 0 {
+				sess.TargetEndpointScores = make(map[string]float64, bm.scores)
+				for i := range bm.scores {
+					sess.TargetEndpointScores[fmt.Sprintf("10.0.0.%d:8000", i+1)] = float64(i) / float64(bm.scores)
+				}
+			}
+			if bm.responseFields > 0 {
+				fields := make(map[string]*structpb.Value, bm.responseFields)
+				for i := range bm.responseFields {
+					fields[fmt.Sprintf("plugin.namespace.%d", i)] = structpb.NewStringValue("value")
+				}
+				sess.Response.DynamicMetadata = &structpb.Struct{Fields: fields}
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				_ = sess.buildRequestDynamicMetadata()
+			}
+		})
+	}
+}
+
+// embeddingParser is a custom parser that inherits the methods of a built-in one.
+type embeddingParser struct{ *openai.OpenAIParser }
+
+func newSegmentsSession(t *testing.T, deps SessionDeps, trusted bool) *Session {
+	t.Helper()
+	sess := NewSession(t.Context(), deps)
+	t.Cleanup(func() { sess.Close(context.WithoutCancel(t.Context())) })
+	_, err := sess.OnRequestHeaders(t.Context(), RequestHeadersInput{
+		Method:        http.MethodPost,
+		Path:          reqcommon.PathChatCompletions,
+		Headers:       map[string]string{":method": http.MethodPost, ":path": reqcommon.PathChatCompletions},
+		HasBody:       true,
+		TrustedCaller: trusted,
+	})
+	require.NoError(t, err)
+	return sess
+}
+
+func chatSegments(t *testing.T) [][]byte {
+	t.Helper()
+	segments, err := reqcommon.MarshalRequestBodySegments(map[string]any{
+		"model": "m", "messages": []any{map[string]any{"role": "user", "content": strings.Repeat("a", 8192)}},
+	})
+	require.NoError(t, err)
+	require.Len(t, segments, 3)
+	return segments
+}
+
+func TestSessionParseSegments_Eligibility(t *testing.T) {
+	segments := chatSegments(t)
+	for name, tc := range map[string]struct {
+		parser    fwkrh.Parser
+		segments  [][]byte
+		untrusted bool
+		telemetry bool
+		want      bool
+	}{
+		"trusted_caller":         {segments: segments, want: true},
+		"untrusted_caller":       {segments: segments, untrusted: true},
+		"tool_calling_telemetry": {segments: segments, telemetry: true},
+		"single_segment":         {segments: [][]byte{reqcommon.JoinSegments(segments)}},
+		"custom_parser":          {segments: segments, parser: embeddingParser{openai.NewOpenAIParser()}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			parser := tc.parser
+			if parser == nil {
+				parser = openai.NewOpenAIParser()
+			}
+			sess := newSegmentsSession(t, SessionDeps{
+				Director:                    &noopDirector{},
+				ParserRegistry:              parsing.NewParserRegistry([]fwkrh.Parser{parser}, logr.Discard()),
+				ToolCallingTelemetryEnabled: tc.telemetry,
+			}, !tc.untrusted)
+			require.Equal(t, tc.want, sess.ParseSegments(tc.segments) != nil)
+		})
+	}
+}
+
+func TestSessionOnParsedSegments(t *testing.T) {
+	segments := chatSegments(t)
+	director := &schedulingSessionDirector{}
+	sess := newSegmentsSession(t, SessionDeps{
+		Director:       director,
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+	}, true)
+
+	decision, err := sess.OnParsedSegments(sess.CallContext(), sess.ParseSegments(segments), nil)
+	require.NoError(t, err)
+	require.Equal(t, DecisionRoute, decision.Kind)
+	require.Nil(t, decision.MutatedBody, "the caller forwards its own segments")
+	require.Equal(t, int(reqcommon.SegmentsLen(segments)), sess.RequestSize)
+	require.Equal(t, "m", director.handleRequestBody.Model)
+	require.Len(t, director.handleRequestBody.ChatCompletions.Messages(), 1, "plugins get the typed body")
+	require.Nil(t, director.handleRequestBody.RawBody)
 }

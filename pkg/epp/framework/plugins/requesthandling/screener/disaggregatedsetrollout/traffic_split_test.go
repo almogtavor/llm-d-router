@@ -26,6 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/trafficsplit"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -72,10 +73,20 @@ func TestApplyTrafficSplit(t *testing.T) {
 			split(map[string]float64{"stable": 90, "canary": 10}), map[string]float64{"a": 0.9, "b": 0.1}},
 		{"canary_100_serves_all_once_stable_is_gone", map[string]float64{"b": 1}, map[string]string{"b": "canary"}, split(map[string]float64{"canary": 100}), map[string]float64{"b": 1}},
 		{"route_target_without_percent_stays_at_0", map[string]float64{"a": 0.6, "b": 0.2, "c": 0.2}, map[string]string{"b": "canary-a", "c": "canary-b"},
-			&TrafficSplit{LabelKey: testClassLabel, Percent: map[string]float64{"canary-a": 5}, Routes: []TrafficRoute{{To: "canary-b", Values: []string{"team-a"}}}},
+			&TrafficSplit{LabelKey: testClassLabel, Percent: map[string]float64{"canary-a": 5}, Routes: []trafficsplit.Route{{To: "canary-b", Values: []string{"team-a"}}}},
 			map[string]float64{"a": 0.95, "b": 0.05, "c": 0}},
 		{"two_revisions_of_one_class_split_by_pod_share", map[string]float64{"a": 0.5, "b": 0.3, "c": 0.2}, map[string]string{"b": "canary", "c": "canary"}, split(map[string]float64{"canary": 10}),
 			map[string]float64{"a": 0.9, "b": 0.06, "c": 0.04}},
+		// Every addition order of 0.1 and three 33.3 sums to 99.99999999999999.
+		{"fractional_percents_summing_to_100_cover_all_traffic", map[string]float64{"a": 0.25, "b": 0.25, "c": 0.25, "d": 0.25},
+			map[string]string{"a": "canary", "b": "x", "c": "y", "d": "z"}, split(map[string]float64{"canary": 0.1, "x": 33.3, "y": 33.3, "z": 33.3}),
+			map[string]float64{"a": 0.001, "b": 0.333, "c": 0.333, "d": 0.333}},
+		{"fractional_percents_summing_to_100_leave_unlisted_at_0", map[string]float64{"u": 0.2, "a": 0.2, "b": 0.2, "c": 0.2, "d": 0.2},
+			map[string]string{"a": "canary", "b": "x", "c": "y", "d": "z"}, split(map[string]float64{"canary": 0.1, "x": 33.3, "y": 33.3, "z": 33.3}),
+			map[string]float64{"u": 0, "a": 0.001, "b": 0.333, "c": 0.333, "d": 0.333}},
+		{"fractional_percents_short_of_100_keep_the_gap", map[string]float64{"a": 0.25, "b": 0.25, "c": 0.25, "d": 0.25},
+			map[string]string{"a": "canary", "b": "x", "c": "y", "d": "z"}, split(map[string]float64{"canary": 0.1, "x": 33.3, "y": 33.3, "z": 33.2}),
+			map[string]float64{"a": 0, "b": 0, "c": 0, "d": 0}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -97,10 +108,11 @@ func TestApplyTrafficSplit(t *testing.T) {
 
 func TestValidate_TrafficSplit(t *testing.T) {
 	bad := map[string]*TrafficSplit{
-		"empty class":     {LabelKey: testClassLabel, Percent: map[string]float64{"": 5}},
+		"empty target":    {LabelKey: testClassLabel, Percent: map[string]float64{"": 5}},
 		"within [0, 100]": {LabelKey: testClassLabel, Percent: map[string]float64{"canary": 101}},
 		"more than 100":   {LabelKey: testClassLabel, Percent: map[string]float64{"a": 60, "b": 50}},
 		"must be within":  {LabelKey: testClassLabel, Percent: map[string]float64{"canary": -1}},
+		"to 100.000001":   {LabelKey: testClassLabel, Percent: map[string]float64{"a": 50, "b": 50.000001}},
 	}
 	for want, split := range bad {
 		cfg := validConfig()
@@ -116,6 +128,11 @@ func TestValidate_TrafficSplit(t *testing.T) {
 	if err := ok.Validate(); err != nil {
 		t.Fatalf("valid split rejected: %v", err)
 	}
+	// Every addition order of 0.4 and three 33.2 sums to 100.00000000000001.
+	ok = splitConfig(map[string]float64{"canary": 0.4, "a": 33.2, "b": 33.2, "c": 33.2})
+	if err := ok.Validate(); err != nil {
+		t.Fatalf("split summing to 100 rejected: %v", err)
+	}
 }
 
 func splitCandidates(stable, canary int) []fwksched.Endpoint {
@@ -129,7 +146,7 @@ func splitCandidates(stable, canary int) []fwksched.Endpoint {
 	return out
 }
 
-func seedSplitPods(t *testing.T, screener *Screener, stable, canary int) {
+func seedSplitPods(t testing.TB, screener *Screener, stable, canary int) {
 	t.Helper()
 	for i := range stable {
 		for _, role := range []string{"prefill", "decode"} {
@@ -326,7 +343,7 @@ func TestReconfigureEnablesSplitOnTrackedPods(t *testing.T) {
 	if got := canaryShare(t, screener, candidates, nil); math.Abs(got-2.0/6.0) > 0.02 {
 		t.Fatalf("no split: canary share %.3f, want pod counts 0.333", got)
 	}
-	apply, err := screener.PrepareReconfigure(reconfigureParams(t, routesConfig(map[string]float64{"canary": 0}, TrafficRoute{To: "canary", Values: []string{"team-a"}})))
+	apply, err := screener.PrepareReconfigure(reconfigureParams(t, routesConfig(map[string]float64{"canary": 0}, trafficsplit.Route{To: "canary", Values: []string{"team-a"}})))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -336,6 +353,15 @@ func TestReconfigureEnablesSplitOnTrackedPods(t *testing.T) {
 	}
 	if got := canaryShare(t, screener, candidates, map[string]string{metadata.FlowFairnessIDKey: "team-a"}); got != 1 {
 		t.Fatalf("after reload team-a must reach the canary, got %.3f", got)
+	}
+	disable, err := screener.PrepareReconfigure(reconfigureParams(t, config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	disable()
+	snapshot := screener.distributionSnapshot()
+	if snapshot.split != nil || !approx(snapshot.shares["canary-rev"], 2.0/6.0) {
+		t.Fatalf("after disabling split: split=%v canary share=%.4f, want nil and 0.3333", snapshot.split, snapshot.shares["canary-rev"])
 	}
 }
 
@@ -353,14 +379,14 @@ func TestReconfigureRefusesOtherFields(t *testing.T) {
 	}
 }
 
-func routesConfig(percent map[string]float64, routes ...TrafficRoute) Config {
+func routesConfig(percent map[string]float64, routes ...trafficsplit.Route) Config {
 	config := splitConfig(percent)
 	config.RevisionGating.TrafficSplit.Routes = routes
 	return config
 }
 
 func TestScreenerRouteToCanaryOthersFollowPercent(t *testing.T) {
-	screener := newTestScreener(routesConfig(map[string]float64{"canary": 5}, TrafficRoute{To: "canary", Values: []string{"team-a", "team-c"}}))
+	screener := newTestScreener(routesConfig(map[string]float64{"canary": 5}, trafficsplit.Route{To: "canary", Values: []string{"team-a", "team-c"}}))
 	seedSplitPods(t, screener, 4, 2)
 	candidates := splitCandidates(4, 2)
 	for _, team := range []string{"team-a", "team-c"} {
@@ -374,7 +400,7 @@ func TestScreenerRouteToCanaryOthersFollowPercent(t *testing.T) {
 }
 
 func TestScreenerRouteWithoutPercent(t *testing.T) {
-	screener := newTestScreener(routesConfig(nil, TrafficRoute{To: "canary", Values: []string{"team-a"}}))
+	screener := newTestScreener(routesConfig(nil, trafficsplit.Route{To: "canary", Values: []string{"team-a"}}))
 	seedSplitPods(t, screener, 4, 2)
 	candidates := splitCandidates(4, 2)
 	if got := canaryShare(t, screener, candidates, map[string]string{metadata.FlowFairnessIDKey: "team-a"}); got != 1 {
@@ -407,7 +433,7 @@ func seedUnlabeledStable(t *testing.T, screener *Screener, stable, canary int) {
 
 func TestScreenerRouteWithoutToTargetsLabeledPods(t *testing.T) {
 	// Only the canary Pods carry the label, so the route needs no To.
-	screener := newTestScreener(routesConfig(nil, TrafficRoute{Values: []string{"team-a"}}))
+	screener := newTestScreener(routesConfig(nil, trafficsplit.Route{Values: []string{"team-a"}}))
 	seedUnlabeledStable(t, screener, 4, 2)
 	candidates := splitCandidates(4, 2)
 	if got := canaryShare(t, screener, candidates, map[string]string{metadata.FlowFairnessIDKey: "team-a"}); got != 1 {
@@ -420,8 +446,8 @@ func TestScreenerRouteWithoutToTargetsLabeledPods(t *testing.T) {
 
 func TestScreenerRoutesToTwoVersionsOthersGetNoEndpoint(t *testing.T) {
 	screener := newTestScreener(routesConfig(nil,
-		TrafficRoute{To: "stable", Values: []string{"team-a"}},
-		TrafficRoute{To: "canary", Values: []string{"team-b"}}))
+		trafficsplit.Route{To: "stable", Values: []string{"team-a"}},
+		trafficsplit.Route{To: "canary", Values: []string{"team-b"}}))
 	seedSplitPods(t, screener, 4, 2)
 	candidates := splitCandidates(4, 2)
 	if got := canaryShare(t, screener, candidates, map[string]string{metadata.FlowFairnessIDKey: "team-a"}); got != 0 {
@@ -437,13 +463,13 @@ func TestScreenerRoutesToTwoVersionsOthersGetNoEndpoint(t *testing.T) {
 }
 
 func TestScreenerRouteDeprecatedHeaderAndCustomHeader(t *testing.T) {
-	screener := newTestScreener(routesConfig(map[string]float64{"canary": 0}, TrafficRoute{To: "canary", Values: []string{"team-a"}}))
+	screener := newTestScreener(routesConfig(map[string]float64{"canary": 0}, trafficsplit.Route{To: "canary", Values: []string{"team-a"}}))
 	seedSplitPods(t, screener, 4, 2)
 	candidates := splitCandidates(4, 2)
 	if got := canaryShare(t, screener, candidates, map[string]string{metadata.OldFlowFairnessIDKey: "team-a"}); got != 1 {
 		t.Fatalf("deprecated metadata.FlowFairnessIDKey header must route team-a, got share %.3f", got)
 	}
-	custom := newTestScreener(routesConfig(map[string]float64{"canary": 0}, TrafficRoute{To: "canary", Header: "X-User", Values: []string{"alice"}}))
+	custom := newTestScreener(routesConfig(map[string]float64{"canary": 0}, trafficsplit.Route{To: "canary", Header: "X-User", Values: []string{"alice"}}))
 	seedSplitPods(t, custom, 4, 2)
 	if got := canaryShare(t, custom, candidates, map[string]string{"x-user": "alice"}); got != 1 {
 		t.Fatalf("custom header must route alice, got share %.3f", got)
@@ -455,8 +481,8 @@ func TestScreenerRouteDeprecatedHeaderAndCustomHeader(t *testing.T) {
 
 func TestScreenerFirstMatchingRouteWins(t *testing.T) {
 	screener := newTestScreener(routesConfig(nil,
-		TrafficRoute{To: "canary", Values: []string{"team-a"}},
-		TrafficRoute{To: "stable", Values: []string{"team-a", "team-b"}}))
+		trafficsplit.Route{To: "canary", Values: []string{"team-a"}},
+		trafficsplit.Route{To: "stable", Values: []string{"team-a", "team-b"}}))
 	seedSplitPods(t, screener, 4, 2)
 	if got := canaryShare(t, screener, splitCandidates(4, 2), map[string]string{metadata.FlowFairnessIDKey: "team-a"}); got != 1 {
 		t.Fatalf("the first route must win for team-a, got canary share %.3f", got)
@@ -464,7 +490,7 @@ func TestScreenerFirstMatchingRouteWins(t *testing.T) {
 }
 
 func TestScreenerRouteClassDownFallsBackToSplit(t *testing.T) {
-	screener := newTestScreener(routesConfig(map[string]float64{"canary": 5}, TrafficRoute{To: "canary", Values: []string{"team-a"}}))
+	screener := newTestScreener(routesConfig(map[string]float64{"canary": 5}, trafficsplit.Route{To: "canary", Values: []string{"team-a"}}))
 	seedSplitPods(t, screener, 4, 0)
 	if got := canaryShare(t, screener, splitCandidates(4, 0), map[string]string{metadata.FlowFairnessIDKey: "team-a"}); got != 0 {
 		t.Fatalf("canary down: team-a must be served by stable, got canary share %.3f", got)
@@ -480,19 +506,19 @@ func TestValidate_TrafficSplitRoutes(t *testing.T) {
 		}
 	}
 	cfg := validConfig()
-	cfg.RevisionGating.TrafficSplit = &TrafficSplit{Routes: []TrafficRoute{{Values: []string{"team-a"}}}}
+	cfg.RevisionGating.TrafficSplit = &TrafficSplit{Routes: []trafficsplit.Route{{Values: []string{"team-a"}}}}
 	assertValidateError(t, cfg, "routes[0].to is required")
-	cfg.RevisionGating.TrafficSplit = &TrafficSplit{LabelKey: DefaultSetNameLabel, Routes: []TrafficRoute{{Values: []string{"team-a"}}}}
+	cfg.RevisionGating.TrafficSplit = &TrafficSplit{LabelKey: DefaultSetNameLabel, Routes: []trafficsplit.Route{{Values: []string{"team-a"}}}}
 	assertValidateError(t, cfg, "routes[0].to is required")
 	cfg.RevisionGating.TrafficSplit = &TrafficSplit{Percent: map[string]float64{"canary-set": 5}}
 	if err := cfg.Validate(); err != nil || cfg.RevisionGating.TrafficSplit.LabelKey != DefaultSetNameLabel {
 		t.Fatalf("default labelKey: err=%v key=%q", err, cfg.RevisionGating.TrafficSplit.LabelKey)
 	}
-	cfg.RevisionGating.TrafficSplit = &TrafficSplit{LabelKey: testClassLabel, Routes: []TrafficRoute{{To: "canary"}}}
+	cfg.RevisionGating.TrafficSplit = &TrafficSplit{LabelKey: testClassLabel, Routes: []trafficsplit.Route{{To: "canary"}}}
 	assertValidateError(t, cfg, "at least one value")
-	cfg.RevisionGating.TrafficSplit = &TrafficSplit{LabelKey: testClassLabel, Routes: []TrafficRoute{{Values: []string{""}}}}
+	cfg.RevisionGating.TrafficSplit = &TrafficSplit{LabelKey: testClassLabel, Routes: []trafficsplit.Route{{Values: []string{""}}}}
 	assertValidateError(t, cfg, "empty value")
-	ok := routesConfig(nil, TrafficRoute{Values: []string{"team-a"}}, TrafficRoute{Header: "X-User", Values: []string{"alice"}})
+	ok := routesConfig(nil, trafficsplit.Route{Values: []string{"team-a"}}, trafficsplit.Route{Header: "X-User", Values: []string{"alice"}})
 	if err := ok.Validate(); err != nil {
 		t.Fatalf("routes-only split rejected: %v", err)
 	}
@@ -525,7 +551,7 @@ func TestScreenerDefaultLabelKeyIsTheDisaggregatedSetName(t *testing.T) {
 	config.RevisionGating.Mode = GatingModeMaxRole
 	config.RevisionGating.TrafficSplit = &TrafficSplit{
 		Percent: map[string]float64{"prod-canary": 10},
-		Routes:  []TrafficRoute{{To: "prod-canary", Values: []string{"team-a"}}},
+		Routes:  []trafficsplit.Route{{To: "prod-canary", Values: []string{"team-a"}}},
 	}
 	screener := newTestScreener(config)
 	for i := range 4 {
@@ -570,7 +596,7 @@ func TestPrefixCacheNeverRaisesAListedClassAboveItsPercent(t *testing.T) {
 }
 
 func TestScreenerTrafficSplitSumMode(t *testing.T) {
-	config := routesConfig(map[string]float64{"canary": 5}, TrafficRoute{To: "canary", Values: []string{"team-a"}})
+	config := routesConfig(map[string]float64{"canary": 5}, trafficsplit.Route{To: "canary", Values: []string{"team-a"}})
 	config.RevisionGating.Mode = GatingModeSum
 	screener := newTestScreener(config)
 	seedSplitPods(t, screener, 4, 2)
@@ -584,7 +610,7 @@ func TestScreenerTrafficSplitSumMode(t *testing.T) {
 }
 
 func TestScreenerTrafficSplitWithCoordination(t *testing.T) {
-	config := routesConfig(map[string]float64{"canary": 0}, TrafficRoute{To: "canary", Values: []string{"team-a"}})
+	config := routesConfig(map[string]float64{"canary": 0}, trafficsplit.Route{To: "canary", Values: []string{"team-a"}})
 	config.RevisionGating.DisableCoordination = false
 	screener := newTestScreener(config)
 	seedSplitPods(t, screener, 4, 2)
@@ -621,11 +647,49 @@ func TestScreenerTrafficSplitWithCoordination(t *testing.T) {
 	}
 }
 
+// TestScreenerTrafficSplitFractionalPercentsSummingTo100 lists every class with
+// takeOver off, so a false gap would leave no endpoint.
+func TestScreenerTrafficSplitFractionalPercentsSummingTo100(t *testing.T) {
+	tests := []struct {
+		name              string
+		localCoordination bool
+		wantSyncerCalls   int
+	}{
+		{"shared_coordination", false, 1},
+		{"local_coordination", true, 0},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			// Every addition order of 0.1 and three 33.3 sums to 99.99999999999999.
+			config := splitConfig(map[string]float64{"canary": 0.1, "a": 33.3, "b": 33.3, "c": 33.3})
+			config.RevisionGating.LocalCoordination = test.localCoordination
+			screener := newTestScreener(config)
+			classes := []string{"canary", "a", "b", "c"}
+			candidates := make([]fwksched.Endpoint, 0, len(classes))
+			for _, class := range classes {
+				for _, role := range []string{"prefill", "decode"} {
+					seedPods(t, screener, classPod(class+"-"+role, class+"-rev", role, class))
+				}
+				candidates = append(candidates, endpoint(class, revLabels(class+"-rev")))
+			}
+			syncer := &decisionSyncer{actual: "a-rev"}
+			screener.handle.SetCrossReplicaSyncer(syncer)
+			request := &fwksched.InferenceRequest{Headers: map[string]string{reqcommon.RequestIDHeaderKey: "r1"}}
+			if got := screenCandidates(t, screener, request, candidates); len(got) == 0 {
+				t.Fatal("want an endpoint, got none")
+			}
+			if syncer.calls != test.wantSyncerCalls {
+				t.Fatalf("GetOrSet calls %d, want %d", syncer.calls, test.wantSyncerCalls)
+			}
+		})
+	}
+}
+
 // TestScreenerRouteSkipsRevisionMissingFromEndpoints keeps a routed request
 // served while one revision of its class is tracked but absent from the
 // request's endpoints, as during a rollout or discovery lag.
 func TestScreenerRouteSkipsRevisionMissingFromEndpoints(t *testing.T) {
-	screener := newTestScreener(routesConfig(nil, TrafficRoute{To: "canary", Values: []string{"team-a"}}))
+	screener := newTestScreener(routesConfig(nil, trafficsplit.Route{To: "canary", Values: []string{"team-a"}}))
 	seedSplitPods(t, screener, 4, 2)
 	for _, role := range []string{"prefill", "decode"} {
 		seedPods(t, screener, classPod("c2-"+role, "canary-rev-2", role, "canary"))
@@ -646,5 +710,52 @@ func TestApplyTrafficSplitPercentsSummingTo100AreExact(t *testing.T) {
 		if got := applyTrafficSplit(shares, classes, split)["u"]; got != 0 {
 			t.Fatalf("unlisted share = %v, want exactly 0", got)
 		}
+	}
+}
+
+// A routed request can arrive before the first Pod notification, at startup
+// or while the scope has no Pods.
+func TestScreenerRoutedRequestBeforeFirstPodNotification(t *testing.T) {
+	screener := newTestScreener(routesConfig(nil, trafficsplit.Route{To: "canary", Values: []string{"team-a"}}))
+	request := &fwksched.InferenceRequest{Headers: map[string]string{metadata.FlowFairnessIDKey: "team-a"}}
+	if got := screenCandidates(t, screener, request, splitCandidates(4, 2)); len(got) != 0 {
+		t.Fatalf("got %d endpoints before any Pod is known, want none", len(got))
+	}
+}
+
+func BenchmarkPodNotificationUpdate(b *testing.B) {
+	noSplit := validConfig()
+	noSplit.RevisionGating.Mode = GatingModeMaxRole
+	cases := []struct {
+		name   string
+		config Config
+	}{
+		{"no_split", noSplit},
+		{"with_split", splitConfig(map[string]float64{"canary": 5})},
+	}
+	events := make([]fwkdl.NotificationEvent, 0, 16)
+	for i := range 4 {
+		for _, role := range []string{"prefill", "decode"} {
+			events = append(events,
+				podEvent(b, classPod(fmt.Sprintf("s-%s-%d", role, i), "stable-rev", role, "stable"), fwkdl.EventAddOrUpdate),
+				podEvent(b, classPod(fmt.Sprintf("c-%s-%d", role, i), "canary-rev", role, "canary"), fwkdl.EventAddOrUpdate),
+			)
+		}
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			screener := newTestScreener(tc.config)
+			seedSplitPods(b, screener, 4, 4)
+			handler := &podNotificationHandler{screener: screener}
+			ctx := b.Context()
+			b.ReportAllocs()
+			i := 0
+			for b.Loop() {
+				if err := handler.Extract(ctx, events[i%len(events)]); err != nil {
+					b.Fatal(err)
+				}
+				i++
+			}
+		})
 	}
 }

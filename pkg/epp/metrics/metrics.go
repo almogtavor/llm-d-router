@@ -131,6 +131,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdSchedulerFailuresTotal)
 		metrics.Registry.MustRegister(llmdPluginProcessingLatencies)
 		metrics.Registry.MustRegister(llmdPluginDataScopeViolations)
+		metrics.Registry.MustRegister(llmdPluginPanics)
 		metrics.Registry.MustRegister(llmdRequestProcessingLatency)
 		metrics.Registry.MustRegister(llmdResponseProcessingLatency)
 		metrics.Registry.MustRegister(llmdInferenceExtensionInfo)
@@ -138,6 +139,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdFlowControlDispatchCycleDuration)
 		metrics.Registry.MustRegister(llmdFlowControlQueueSize)
 		metrics.Registry.MustRegister(llmdFlowControlQueueBytes)
+		metrics.Registry.MustRegister(llmdFlowControlOldestQueuedRequestAge)
 		metrics.Registry.MustRegister(llmdFlowControlReplicasQueueSize)
 		metrics.Registry.MustRegister(llmdFlowControlReplicasRecentWait)
 		metrics.Registry.MustRegister(llmdFlowControlReplicasLastDispatch)
@@ -148,10 +150,14 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		// llm_d_epp prefix only.
 		metrics.Registry.MustRegister(llmdFlowControlStaleEndpoints)
 		metrics.Registry.MustRegister(llmdUtilizationDetectorFilterFailOpenTotal)
+		metrics.Registry.MustRegister(llmdConcurrencyDetectorFilterFailOpenTotal)
 		metrics.Registry.MustRegister(llmdFlowControlDetectorSaturation)
 		metrics.Registry.MustRegister(llmdFlowControlDetectorCapacity)
 		metrics.Registry.MustRegister(llmdFlowControlPoolCapacityRequests)
 		metrics.Registry.MustRegister(llmdFlowControlPoolCapacityTokens)
+		metrics.Registry.MustRegister(llmdFlowControlEffectiveRequestBudget)
+		metrics.Registry.MustRegister(llmdFlowControlBudgetReplicas)
+		metrics.Registry.MustRegister(llmdFlowControlLocalInflightRequests)
 		metrics.Registry.MustRegister(llmdFlowControlCapacityUtilizationRequests)
 		metrics.Registry.MustRegister(llmdFlowControlCapacityUtilizationBytes)
 		metrics.Registry.MustRegister(llmdFlowControlGlobalCapacityUtilizationRequests)
@@ -227,12 +233,14 @@ func Reset() {
 	llmdSchedulerFailuresTotal.Reset()
 	llmdPluginProcessingLatencies.Reset()
 	llmdPluginDataScopeViolations.Reset()
+	llmdPluginPanics.Reset()
 	llmdRequestProcessingLatency.Reset()
 	llmdResponseProcessingLatency.Reset()
 	llmdInferenceExtensionInfo.Reset()
 	llmdFlowControlRequestQueueDuration.Reset()
 	llmdFlowControlQueueSize.Reset()
 	llmdFlowControlQueueBytes.Reset()
+	llmdFlowControlOldestQueuedRequestAge.Reset()
 	flowControlWaits.Lock()
 	flowControlWaits.totals = map[string]map[int]FlowControlWaitTotals{}
 	flowControlWaits.Unlock()
@@ -244,10 +252,14 @@ func Reset() {
 	llmdFlowControlPeerQueuedRequests.Reset()
 	llmdFlowControlStaleEndpoints.Reset()
 	llmdUtilizationDetectorFilterFailOpenTotal.Reset()
+	llmdConcurrencyDetectorFilterFailOpenTotal.Reset()
 	llmdFlowControlDetectorSaturation.Reset()
 	llmdFlowControlDetectorCapacity.Reset()
 	llmdFlowControlPoolCapacityRequests.Reset()
 	llmdFlowControlPoolCapacityTokens.Reset()
+	llmdFlowControlEffectiveRequestBudget.Reset()
+	llmdFlowControlBudgetReplicas.Reset()
+	llmdFlowControlLocalInflightRequests.Reset()
 	llmdFlowControlCapacityUtilizationRequests.Reset()
 	llmdFlowControlCapacityUtilizationBytes.Reset()
 	llmdFlowControlGlobalCapacityUtilizationRequests.Reset()
@@ -657,6 +669,8 @@ const (
 	SchedulerFailureReasonAllFiltered         = "all_filtered"
 	SchedulerFailureReasonNoProfileSelected   = "no_profile_selected"
 	SchedulerFailureReasonProfileHandlerError = "profile_handler_error"
+	SchedulerFailureReasonPluginPanic         = "plugin_panic"
+	SchedulerFailureReasonInternalPanic       = "internal_panic"
 )
 
 // RecordSchedulerFailure records a failed scheduling attempt with its reason.
@@ -686,6 +700,11 @@ const (
 // because the plugin did not declare the DataKey.
 func RecordPluginDataScopeViolation(extensionPoint, pluginType, pluginName, access string) {
 	llmdPluginDataScopeViolations.WithLabelValues(extensionPoint, pluginType, pluginName, access).Inc()
+}
+
+// RecordPluginPanic records a recovered panic of a plugin at an extension point.
+func RecordPluginPanic(extensionPoint, pluginType, pluginName string) {
+	llmdPluginPanics.WithLabelValues(extensionPoint, pluginType, pluginName).Inc()
 }
 
 func RecordInferenceExtensionInfo(commitSha, buildRef string) {
@@ -877,6 +896,17 @@ func SubFlowControlQueueBytes(fairnessID, priority, inferencePool, modelName, ta
 	llmdFlowControlQueueBytes.WithLabelValues(fairnessID, priority, inferencePool, modelName, targetModelName).Sub(float64(bytes))
 }
 
+// RecordFlowControlOldestQueuedRequestAge sets how long the oldest request still queued in a priority band has
+// waited; 0 when the band holds none.
+func RecordFlowControlOldestQueuedRequestAge(priority, inferencePool string, age time.Duration) {
+	llmdFlowControlOldestQueuedRequestAge.WithLabelValues(priority, inferencePool).Set(age.Seconds())
+}
+
+// DeleteFlowControlOldestQueuedRequestAge removes the gauge of a band that no longer exists.
+func DeleteFlowControlOldestQueuedRequestAge(priority, inferencePool string) {
+	llmdFlowControlOldestQueuedRequestAge.DeleteLabelValues(priority, inferencePool)
+}
+
 // RecordFlowControlPoolSaturation records the current saturation level for an inference pool
 // partitioned by pipeline stage ("prefill", "decode", or "effective").
 func RecordFlowControlPoolSaturation(inferencePool, stage string, saturation float64) {
@@ -893,9 +923,8 @@ func DeleteFlowControlPoolSaturation(inferencePool, stage string) {
 	llmdFlowControlPoolSaturation.DeleteLabelValues(inferencePool, stage)
 }
 
-// RecordFlowControlStaleEndpoints records how many candidate endpoints the given saturation
-// detector scored as fully saturated because their metrics were missing or stale, for the
-// given pipeline stage (empty when unpartitioned).
+// RecordFlowControlStaleEndpoints records how many candidate endpoints of the given saturation
+// detector had missing or stale metrics, for the given pipeline stage (empty when unpartitioned).
 func RecordFlowControlStaleEndpoints(detector, stage string, count int) {
 	llmdFlowControlStaleEndpoints.WithLabelValues(detector, stage).Set(float64(count))
 }
@@ -904,6 +933,12 @@ func RecordFlowControlStaleEndpoints(detector, stage string, count int) {
 // its input unchanged because no candidate endpoint passed.
 func RecordUtilizationDetectorFilterFailOpen(detector string) {
 	llmdUtilizationDetectorFilterFailOpenTotal.WithLabelValues(detector).Inc()
+}
+
+// RecordConcurrencyDetectorFilterFailOpen counts a concurrency detector Filter call that returned
+// all candidates because none passed.
+func RecordConcurrencyDetectorFilterFailOpen(detector string) {
+	llmdConcurrencyDetectorFilterFailOpenTotal.WithLabelValues(detector).Inc()
 }
 
 // DeleteFlowControlStaleEndpointsStage removes the stale-endpoints gauge series of every
@@ -948,6 +983,25 @@ func RecordFlowControlPoolCapacityTokens(inferencePool, source string, capacity 
 	llmdFlowControlPoolCapacityTokens.WithLabelValues(inferencePool, source).Set(float64(capacity))
 }
 
+// RecordFlowControlRequestBudget records the per-endpoint request capacity a concurrency detector
+// enforces after dividing maxConcurrency across replicas, and the replica count it divided by.
+func RecordFlowControlRequestBudget(detector string, budget int64, replicas int) {
+	llmdFlowControlEffectiveRequestBudget.WithLabelValues(detector).Set(float64(budget))
+	llmdFlowControlBudgetReplicas.WithLabelValues(detector).Set(float64(replicas))
+}
+
+// RecordFlowControlLocalInflightRequests records the requests this replica has in flight on the
+// endpoints a concurrency detector evaluated for a pipeline stage.
+func RecordFlowControlLocalInflightRequests(detector, stage string, requests int64) {
+	llmdFlowControlLocalInflightRequests.WithLabelValues(detector, stage).Set(float64(requests))
+}
+
+// DeleteFlowControlLocalInflightRequestsStage removes the local in-flight request series of every
+// detector for a pipeline stage.
+func DeleteFlowControlLocalInflightRequestsStage(stage string) {
+	llmdFlowControlLocalInflightRequests.DeletePartialMatch(prometheus.Labels{"stage": stage})
+}
+
 // RecordFlowControlCapacityUtilizationRequests sets the request-count capacity utilization ratio
 // (occupancy/effective capacity, 0.0-1.0) for a single priority band. The band denominator falls back to a default
 // when unconfigured, so every configured band reports a series.
@@ -956,8 +1010,8 @@ func RecordFlowControlCapacityUtilizationRequests(priority, inferencePool string
 }
 
 // RecordFlowControlCapacityUtilizationBytes sets the byte-size capacity utilization ratio (occupancy/effective
-// capacity, 0.0-1.0) for a single priority band. The band denominator falls back to a default when unconfigured, so
-// every configured band reports a series.
+// capacity) for a single priority band. The band denominator falls back to the band's share of the global byte
+// limit when unconfigured, so every configured band reports a series.
 func RecordFlowControlCapacityUtilizationBytes(priority, inferencePool string, ratio float64) {
 	llmdFlowControlCapacityUtilizationBytes.WithLabelValues(priority, inferencePool).Set(ratio)
 }

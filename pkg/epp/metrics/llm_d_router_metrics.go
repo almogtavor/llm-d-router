@@ -314,6 +314,16 @@ var (
 		[]string{"extension_point", "plugin_type", "plugin_name", "access"},
 	)
 
+	llmdPluginPanics = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "plugin_panics_total",
+			Help: metricsutil.HelpMsgWithStability("Total number of plugin panics recovered, by extension point, "+
+				"plugin type and plugin name.", compbasemetrics.ALPHA),
+		},
+		[]string{"extension_point", "plugin_type", "plugin_name"},
+	)
+
 	llmdRequestProcessingLatency = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
@@ -411,7 +421,7 @@ var (
 		prometheus.GaugeOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
 			Name:      "flow_control_replicas_recent_wait_seconds",
-			Help:      metricsutil.HelpMsgWithStability("Mean queue time of the requests that left the Flow Control queues of all EPP replicas sharing the cross-replica syncer in the last 30 seconds, dispatched, expired or cancelled; 0 when none.", compbasemetrics.ALPHA),
+			Help:      metricsutil.HelpMsgWithStability("Mean queue time of the requests that left the Flow Control queues of all EPP replicas sharing the cross-replica syncer in the last 30 seconds, dispatched or expired, and cancelled when that raises the mean; 0 when none.", compbasemetrics.ALPHA),
 		},
 		[]string{"priority", "inference_pool"},
 	)
@@ -441,6 +451,18 @@ var (
 			Help:      metricsutil.HelpMsgWithStability("Current total size in bytes of requests actively held in the Flow Control queue.", compbasemetrics.ALPHA),
 		},
 		append([]string{"fairness_id", "priority", "inference_pool"}, modelLabels...),
+	)
+
+	llmdFlowControlOldestQueuedRequestAge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_oldest_queued_request_age_seconds",
+			Help: metricsutil.HelpMsgWithStability(
+				"Time since the oldest request still held in a priority band's Flow Control queues was enqueued, "+
+					"as of the most recent queue scan; 0 when the band holds none.",
+				compbasemetrics.ALPHA),
+		},
+		[]string{"priority", "inference_pool"},
 	)
 
 	llmdFlowControlPeerQueuedRequests = prometheus.NewGaugeVec(
@@ -485,6 +507,19 @@ var (
 		[]string{"detector"},
 	)
 
+	llmdConcurrencyDetectorFilterFailOpenTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "concurrency_detector_filter_fail_open_total",
+			Help: metricsutil.HelpMsgWithStability(
+				"Number of Filter calls in which no candidate endpoint passed the concurrency detector's limits, "+
+					"so the filter returned all candidates. Includes calls made by a prefix-cache-aware admitter "+
+					"that references the detector.",
+				compbasemetrics.ALPHA),
+		},
+		[]string{"detector"},
+	)
+
 	llmdFlowControlStaleEndpoints = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
@@ -492,7 +527,9 @@ var (
 			Help: metricsutil.HelpMsgWithStability(
 				"Number of candidate endpoints whose metrics are missing or older than the staleness threshold, as of "+
 					"the most recent saturation evaluation. Recorded by the utilization saturation detector, which scores "+
-					"these endpoints according to stalenessPolicy: saturated by default or excluded under ignore. A nonzero "+
+					"these endpoints according to stalenessPolicy: as fully saturated under saturated, or not at all under "+
+					"ignore and hold (default). While no endpoint has fresh metrics, hold uses the last ones of each for "+
+					"stalenessHoldDuration. A nonzero "+
 					"value during a dispatch stall indicates a metrics collection problem rather than genuine overload. "+
 					"Labeled by the pipeline stage ('prefill' or 'decode') whose endpoints were evaluated; the stage "+
 					"label is empty when the detector is evaluated without stage partitioning.",
@@ -566,6 +603,45 @@ var (
 		[]string{"inference_pool", "capacity_source"},
 	)
 
+	llmdFlowControlEffectiveRequestBudget = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_effective_request_budget",
+			Help: metricsutil.HelpMsgWithStability(
+				"Per-endpoint request capacity this EPP replica enforces when a concurrency-detector has "+
+					"dynamicBudget enabled: ceil(maxConcurrency / budget_replicas * budgetOversubscription). "+
+					"Labeled by the detector plugin name.",
+				compbasemetrics.ALPHA),
+		},
+		[]string{"detector"},
+	)
+
+	llmdFlowControlBudgetReplicas = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_budget_replicas",
+			Help: metricsutil.HelpMsgWithStability(
+				"EPP replica count a concurrency-detector with dynamicBudget enabled divides maxConcurrency by, "+
+					"this replica included. Labeled by the detector plugin name.",
+				compbasemetrics.ALPHA),
+		},
+		[]string{"detector"},
+	)
+
+	llmdFlowControlLocalInflightRequests = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_local_inflight_requests",
+			Help: metricsutil.HelpMsgWithStability(
+				"Requests in flight from this EPP replica on the endpoints a concurrency-detector with dynamicBudget "+
+					"enabled evaluated, as of its most recent evaluation, excluding peer replicas. Labeled by the "+
+					"detector plugin name and by the pipeline stage ('prefill' or 'decode') whose endpoints were "+
+					"evaluated; the stage label is empty when the detector is evaluated without stage partitioning.",
+				compbasemetrics.ALPHA),
+		},
+		[]string{"detector", "stage"},
+	)
+
 	llmdFlowControlCapacityUtilizationRequests = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
@@ -586,9 +662,10 @@ var (
 			Name:      "flow_control_capacity_utilization_bytes",
 			Help: metricsutil.HelpMsgWithStability(
 				"Fraction of a priority band's effective byte-size capacity currently occupied, aggregated over every "+
-					"flow in the band (0.0-1.0). The denominator falls back to a default when the band does not "+
-					"configure one, so every configured band reports a series. The all-bands rollup is a separate "+
-					"metric, flow_control_global_capacity_utilization_bytes.",
+					"flow in the band. The denominator falls back to the band's share of the global byte limit "+
+					"when the band does not configure one, so every configured band reports a series. The value can "+
+					"exceed 1.0 when the share shrinks or an empty band accepts a request larger than its share. The "+
+					"all-bands rollup is a separate metric, flow_control_global_capacity_utilization_bytes.",
 				compbasemetrics.ALPHA),
 		},
 		[]string{"priority", "inference_pool"},
